@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 INSTALLER="$SCRIPT_DIR/install-supply-chain-hook.sh"
 TEMP_DIR="$(mktemp -d)"
@@ -490,6 +490,29 @@ PY
     fi
   fi
 done
+
+# Run a standalone Codex installer with an offline clone containing both
+# legacy root files and Codex-native files.
+TRAD_HOME="$TEMP_DIR/home-traditional"
+TRAD_SCRIPT="$TEMP_DIR/standalone/codex/scripts/bootstrap-crosscheck.sh"
+mkdir -p "$TRAD_HOME" "$(dirname "$TRAD_SCRIPT")" "$TEMP_DIR/traditional-bin"
+cp "$REPO_ROOT/codex/scripts/bootstrap-crosscheck.sh" "$TRAD_SCRIPT"
+cat > "$TEMP_DIR/traditional-bin/git" <<'SH'
+#!/usr/bin/env bash
+set -eu
+[ "$1" = clone ] && [ "$3" = "$HOME/.crosscheck" ] || exit 1
+cp -R "$CLONE_SOURCE" "$3"
+touch "$3/CODEX.md" "$3/codex/agents/native-only.md"
+SH
+chmod +x "$TEMP_DIR/traditional-bin/git"
+PATH="$TEMP_DIR/traditional-bin:$PATH" CLONE_SOURCE="$TEMP_DIR/workspace/codex/CrossCheck" \
+  run_bootstrap_with_declines "$TRAD_HOME" "$TRAD_SCRIPT" "traditional Codex install"
+TRAD_ROOT="$(cd "$TRAD_HOME/.crosscheck" && pwd -P)"
+if ! grep -Fxq "Read and follow the CrossCheck Codex workflow at $TRAD_ROOT/codex/CODEX.md" "$TRAD_HOME/.codex/AGENTS.md" \
+  || [ ! -f "$TRAD_HOME/.codex/agents/native-only.md" ]; then
+  echo "Traditional Codex bootstrap did not use the Codex workflow and agents" >&2
+  exit 1
+fi
 
 # Bootstrap stages for settings must stay on the destination filesystem even
 # when TMPDIR is mounted separately (for example, /dev/shm on Linux).

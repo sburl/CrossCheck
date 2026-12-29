@@ -101,17 +101,13 @@ else
     echo ""
 fi
 
-# Resolve the Codex-native files for either the multi-project or ~/.crosscheck layout.
-if [ -f "$CROSSCHECK_DIR/CODEX.md" ]; then
-    CODEX_SOURCE_DIR="$CROSSCHECK_DIR"
-else
-    CODEX_SOURCE_DIR="$CROSSCHECK_DIR/codex"
-fi
-if [ -f "$CROSSCHECK_DIR/VERSION" ]; then
+# The repository root also contains a legacy CODEX.md.
+if [ "$INSTALL_MODE" = "traditional" ]; then
     CROSSCHECK_ROOT_DIR="$CROSSCHECK_DIR"
 else
     CROSSCHECK_ROOT_DIR="$(cd "$CROSSCHECK_DIR/.." && pwd)"
 fi
+CODEX_SOURCE_DIR="$CROSSCHECK_ROOT_DIR/codex"
 
 # 2. Install a managed pointer in Codex's discovered global instruction file.
 echo "📝 Step 2: Register the global Codex workflow..."

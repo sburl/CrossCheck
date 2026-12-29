@@ -581,6 +581,36 @@ test_postcheckout_leaves_tracked_files_and_venv() {
     fi
 }
 
+test_postcheckout_preserves_tmp_on_index_error() {
+    setup_test_repo "checkout-index"
+    install_postcheckout
+    mkdir -p .tmp bin
+    echo keep > .tmp/tracked
+    git add -f .tmp/tracked
+    CROSSCHECK_HOOK_ALLOW_UNMANAGED=1 .git/hooks/post-checkout old new 1
+    if [ -f .tmp/tracked ]; then
+        pass "Tracked .tmp content survived checkout"
+    else
+        fail "Checkout removed tracked .tmp content"
+    fi
+
+    cat > bin/git <<'EOF'
+#!/bin/sh
+if [ "$1" = ls-files ]; then
+    exit 1
+fi
+exec "$REAL_GIT" "$@"
+EOF
+    chmod +x bin/git
+    REAL_GIT="$(command -v git)" PATH="$PWD/bin:$PATH" CROSSCHECK_HOOK_ALLOW_UNMANAGED=1 \
+        .git/hooks/post-checkout old new 1
+    if [ -f .tmp/tracked ]; then
+        pass "Unreadable index prevented .tmp cleanup"
+    else
+        fail "Checkout removed .tmp content after git ls-files failed"
+    fi
+}
+
 test_postcheckout_skips_scratch_clone() {
     setup_test_repo "checkout-scratch"
     install_postcheckout
@@ -593,7 +623,7 @@ test_postcheckout_skips_scratch_clone() {
     mkdir -p .tmp
     echo junk > .tmp/junk.txt
 
-    output=$(git checkout -q -b feat/scratch 2>&1) || true
+    output=$(CROSSCHECK_MANAGED_ROOTS="$PWD" git checkout -q -b feat/scratch 2>&1) || true
 
     if echo "$output" | grep -q "Branch switched"; then
         fail "Scratch clone under /tmp must not run cleanup"
@@ -724,6 +754,7 @@ EOF
 }
 
 test_postcheckout_leaves_tracked_files_and_venv
+test_postcheckout_preserves_tmp_on_index_error
 test_postcheckout_skips_scratch_clone
 test_postcheckout_managed_root_cleans_untracked_tmp_only
 test_postcheckout_kills_only_repo_runners

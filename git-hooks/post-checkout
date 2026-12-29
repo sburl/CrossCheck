@@ -24,7 +24,7 @@ physical=$(cd "$repo_path" && pwd -P) || exit 0
 # left untouched. CROSSCHECK_HOOK_ALLOW_UNMANAGED=1 is the test override.
 if [ "${CROSSCHECK_HOOK_ALLOW_UNMANAGED:-}" != "1" ]; then
     case "$physical" in
-        /tmp | /tmp/* | /private/tmp | /private/tmp/* | /var/folders | /var/folders/*)
+        /tmp | /tmp/* | /private/tmp | /private/tmp/* | /var/folders | /var/folders/* | /private/var/folders | /private/var/folders/*)
             exit 0
             ;;
     esac
@@ -124,7 +124,7 @@ fi
 # Untracked scratch directory only. A symlink must not be followed, and a
 # tracked path must not be removed.
 if [ -d .tmp ] && [ ! -L .tmp ]; then
-    if [ -z "$(git ls-files -- .tmp)" ]; then
+    if tracked=$(git ls-files -- .tmp) && [ -z "$tracked" ]; then
         echo "  🗑️  Cleaning .tmp directory..."
         find .tmp -mindepth 1 -maxdepth 1 -exec rm -rf {} +
     fi

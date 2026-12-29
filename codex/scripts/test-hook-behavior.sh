@@ -582,6 +582,18 @@ test_postcheckout_leaves_tracked_files_and_venv() {
 }
 
 test_postcheckout_preserves_tmp_on_index_error() {
+    setup_test_repo "checkout-case"
+    install_postcheckout
+    mkdir -p .TMP
+    echo keep > .TMP/file
+    git add -f .TMP/file
+    CROSSCHECK_HOOK_ALLOW_UNMANAGED=1 .git/hooks/post-checkout old new 1
+    if [ -f .TMP/file ]; then
+        pass "Tracked .TMP content survived checkout"
+    else
+        fail "Checkout removed tracked .TMP content"
+    fi
+
     setup_test_repo "checkout-index"
     install_postcheckout
     mkdir -p .tmp bin

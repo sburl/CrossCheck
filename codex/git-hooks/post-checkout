@@ -124,7 +124,7 @@ fi
 # Untracked scratch directory only. A symlink must not be followed, and a
 # tracked path must not be removed.
 if [ -d .tmp ] && [ ! -L .tmp ]; then
-    if tracked=$(git ls-files -- .tmp) && [ -z "$tracked" ]; then
+    if tracked=$(git ls-files -- ':(icase).tmp') && [ -z "$tracked" ]; then
         echo "  🗑️  Cleaning .tmp directory..."
         find .tmp -mindepth 1 -maxdepth 1 -exec rm -rf {} +
     fi

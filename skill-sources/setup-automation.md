@@ -4,7 +4,7 @@ description: Install all automation for a new repo (git hooks + GitHub Actions)
 ---
 
 **Created:** 2026-02-09-00-00
-**Last Updated:** 2026-02-12-12-00
+**Last Updated:** 2026-12-28-16-10
 
 # Setup Automation for Claude Code Workflow
 
@@ -120,7 +120,7 @@ SETUP_DATE=$(date +"%Y-%m-%d-%H-%M")
 if [ ! -f "do-work/README.md" ]; then
     cat > do-work/README.md << DOWORK
 **Created:** $SETUP_DATE
-**Last Updated:** $SETUP_DATE
+**Last Updated:** 2026-12-28-16-10
 
 # Task Queue
 
@@ -133,7 +133,7 @@ fi
 if [ ! -f "user-content/README.md" ]; then
     cat > user-content/README.md << CONTENT
 **Created:** $SETUP_DATE
-**Last Updated:** $SETUP_DATE
+**Last Updated:** 2026-12-28-16-10
 
 # Content (Human-Only Zone)
 
@@ -182,7 +182,7 @@ if [ ! -f ".github/rulesets/protect-main.json" ]; then
 fi
 
 echo "  Also enable auto-delete head branches:"
-echo "    gh api --method PATCH repos/\$(gh repo view --json nameWithOwner -q .nameWithOwner) -f delete_branch_on_merge=true"
+echo "    gh api --method PATCH repos/\$(gh repo view --json nameWithOwner -q .nameWithOwner) -F delete_branch_on_merge=true"
 
 git add .github/
 git commit -m "chore: add GitHub config (CODEOWNERS, dependabot, branch protection)"

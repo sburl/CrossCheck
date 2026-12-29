@@ -101,7 +101,7 @@ if [ "$DELETE_BRANCH_ON_MERGE" = "true" ]; then
     echo "✅ Auto-delete head branches on merge enabled"
 else
     echo "⚠️  WARNING: Auto-delete head branches on merge is disabled"
-    echo "   Enable with: gh api --method PATCH repos/$OWNER/$REPO -f delete_branch_on_merge=true"
+    echo "   Enable with: gh api --method PATCH repos/$OWNER/$REPO -F delete_branch_on_merge=true"
     ISSUES=$((ISSUES + 1))
 fi
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import time
@@ -176,14 +177,12 @@ def select_pull_request(prs: list[PullRequestInfo]) -> PullRequestInfo | None:
     open_prs = [pr for pr in prs if pr.state.upper() == "OPEN"]
     if open_prs:
         return sorted(open_prs, key=lambda pr: pr.number)[-1]
-    merged_prs = [pr for pr in prs if pr.merged_at]
-    if merged_prs:
-        return sorted(merged_prs, key=lambda pr: (pr.merged_at or "", pr.number))[-1]
-    return sorted(prs, key=lambda pr: (pr.closed_at or "", pr.number))[-1]
+    # A more recent closed PR can supersede an old merge on a reused branch.
+    return max(prs, key=lambda pr: (pr.closed_at or pr.merged_at or "", pr.number))
 
 
-def merged_into_base(remote: str, branch: str, base: str) -> bool:
-    result = git("merge-base", "--is-ancestor", f"{remote}/{branch}", f"{remote}/{base}", check=False)
+def merged_into_base(remote: str, sha: str, base: str) -> bool:
+    result = git("merge-base", "--is-ancestor", sha, f"refs/remotes/{remote}/{base}", check=False)
     return result.returncode == 0
 
 
@@ -213,6 +212,10 @@ def classify_branch(
         classification = "keep/open-pr"
         action = "keep"
         reason = f"open PR #{pr.number}"
+    elif pr and pr.merged_at and not merged_into_base(remote, sha, base):
+        classification = "review/unique-after-merge"
+        action = "review"
+        reason = f"current tip is not reachable from {remote}/{base} despite merged PR #{pr.number}"
     elif pr and pr.merged_at:
         classification = "delete/merged-pr"
         action = "delete"
@@ -221,7 +224,7 @@ def classify_branch(
         classification = "review/closed-unmerged-pr"
         action = "review"
         reason = f"closed unmerged PR #{pr.number}"
-    elif merged_into_base(remote, branch, base):
+    elif merged_into_base(remote, sha, base):
         classification = "delete/merged-no-pr"
         action = "delete"
         reason = f"merged into {remote}/{base} with no PR record"
@@ -271,12 +274,25 @@ def build_report(*, repo: str | None, remote: str, base: str, stale_days: int) -
     return sorted(report, key=lambda item: (item.action, item.classification, item.branch))
 
 
-def delete_safe_branches(*, repo: str | None, statuses: list[BranchStatus]) -> list[str]:
+def delete_safe_branches(*, repo: str, remote: str, statuses: list[BranchStatus]) -> list[str]:
+    # Refuse ambiguous push destinations or a report for a different repository.
+    urls = git("remote", "get-url", "--push", "--all", remote).stdout.splitlines()
+    pattern = r"(?:https://github[.]com/|git@github[.]com:|ssh://git@github[.]com/)" + re.escape(repo) + r"(?:[.]git)?"
+    if len(urls) != 1 or not re.fullmatch(pattern, urls[0], re.IGNORECASE):
+        raise ValueError("push destination does not match --repo")
+
+    # Older open PRs can fall outside the report's recent history window.
+    active = gh("api", "--paginate", f"repos/{repo}/pulls?state=open&per_page=100",
+                "--jq", ".[] | .head.ref, .base.ref")
+    protected = set(active.stdout.splitlines())
+    protected.add(gh("api", f"repos/{repo}", "--jq", ".default_branch").stdout.strip())
     deleted: list[str] = []
     for status in statuses:
-        if status.action != "delete":
+        if status.action != "delete" or status.branch in protected:
             continue
-        gh("api", "--method", "DELETE", f"repos/{repo}/git/refs/heads/{status.branch}")
+        ref = f"refs/heads/{status.branch}"
+        # The server must still have the exact tip checked for ancestry.
+        git("push", f"--force-with-lease={ref}:{status.sha}", "--", remote, f":{ref}")
         deleted.append(status.branch)
     return deleted
 
@@ -318,9 +334,9 @@ def main(argv: list[str] | None = None) -> int:
             print("--delete-merged requires --repo OWNER/REPO", file=sys.stderr)
             return 2
         try:
-            deleted = delete_safe_branches(repo=args.repo, statuses=report)
-        except subprocess.CalledProcessError as exc:
-            detail = exc.stderr if exc.stderr else str(exc)
+            deleted = delete_safe_branches(repo=args.repo, remote=args.remote, statuses=report)
+        except (subprocess.CalledProcessError, ValueError) as exc:
+            detail = getattr(exc, "stderr", None) or str(exc)
             print(f"Failed to delete safe merged branches: {detail}", file=sys.stderr)
             return 1
         print(json.dumps({"deleted": deleted}, indent=2))

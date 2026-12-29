@@ -1,7 +1,7 @@
 # Branch Hygiene
 
 **Created:** 2026-04-20-00-00
-**Last Updated:** 2026-04-20-00-00
+**Last Updated:** 2026-12-28-16-10
 
 Remote branches are workflow refs, not long-term storage. CrossCheck treats them as disposable unless they still serve a current workflow.
 
@@ -39,7 +39,7 @@ gh api repos/OWNER/REPO --jq .delete_branch_on_merge
 Enable:
 
 ```bash
-gh api --method PATCH repos/OWNER/REPO -f delete_branch_on_merge=true
+gh api --method PATCH repos/OWNER/REPO -F delete_branch_on_merge=true
 ```
 
 ### 2. Run the branch hygiene report
@@ -58,6 +58,7 @@ This classifies remote branches into:
 - `delete/merged-pr`
 - `delete/merged-no-pr`
 - `review/closed-unmerged-pr`
+- `review/unique-after-merge`
 - `review/stale-unique-no-pr`
 - `review/active-unique-no-pr`
 
@@ -76,7 +77,7 @@ That only deletes:
 - `delete/merged-pr`
 - `delete/merged-no-pr`
 
-It does not touch open PR branches, protected prefixes, or stale unique branches.
+The current tip must be reachable from the base. Squash merges, rebases and reused branch names can therefore require manual review. Refresh remote refs before auditing. Deletion checks the GitHub push destination, excludes open PR heads and bases, and refuses a branch whose tip changed after the audit.
 
 ## Reusable Workflow
 
@@ -99,6 +100,10 @@ on:
   schedule:
     - cron: "17 12 * * 1"
 
+permissions:
+  contents: write
+  pull-requests: read
+
 jobs:
   audit:
     uses: sburl/CrossCheck/.github/workflows/branch-hygiene.yml@main
@@ -114,7 +119,7 @@ When an agent is applying CrossCheck to another repo, use this sequence:
 1. Enable GitHub auto-delete-on-merge:
 
 ```bash
-gh api --method PATCH repos/OWNER/REPO -f delete_branch_on_merge=true
+gh api --method PATCH repos/OWNER/REPO -F delete_branch_on_merge=true
 ```
 
 2. Install the reusable workflow or copy the local workflow file:

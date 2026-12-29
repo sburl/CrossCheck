@@ -606,6 +606,17 @@ test_postcheckout_preserves_tmp_on_index_error() {
         fail "Literal pathspec checkout removed tracked .tmp content"
     fi
 
+    setup_test_repo "checkout-nested"
+    install_postcheckout
+    git worktree add -q --detach .tmp/feature HEAD
+    echo modified > .tmp/feature/README.md
+    CROSSCHECK_HOOK_ALLOW_UNMANAGED=1 git checkout -q -b feat/parent
+    if grep -qx modified .tmp/feature/README.md && [ -f .tmp/feature/.git ]; then
+        pass "Nested worktree and edits survived checkout"
+    else
+        fail "Checkout removed a nested worktree or its edits"
+    fi
+
     setup_test_repo "checkout-index"
     install_postcheckout
     mkdir -p .tmp bin

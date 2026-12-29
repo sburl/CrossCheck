@@ -129,7 +129,9 @@ if [ -d .tmp ] && [ ! -L .tmp ]; then
     if tracked=$(
         unset GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS
         git ls-files -- ':(icase).tmp'
-    ) && [ -z "$tracked" ]; then
+    ) && [ -z "$tracked" ] &&
+        # The parent index cannot see files inside nested repos or worktrees.
+        nested=$(find .tmp -iname .git -prune -print) && [ -z "$nested" ]; then
         echo "  🗑️  Cleaning .tmp directory..."
         find .tmp -mindepth 1 -maxdepth 1 -exec rm -rf {} +
     fi

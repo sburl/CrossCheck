@@ -120,7 +120,7 @@ SETUP_DATE=$(date +"%Y-%m-%d-%H-%M")
 if [ ! -f "do-work/README.md" ]; then
     cat > do-work/README.md << DOWORK
 **Created:** $SETUP_DATE
-**Last Updated:** 2026-12-28-16-10
+**Last Updated:** $SETUP_DATE
 
 # Task Queue
 
@@ -133,7 +133,7 @@ fi
 if [ ! -f "user-content/README.md" ]; then
     cat > user-content/README.md << CONTENT
 **Created:** $SETUP_DATE
-**Last Updated:** 2026-12-28-16-10
+**Last Updated:** $SETUP_DATE
 
 # Content (Human-Only Zone)
 

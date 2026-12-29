@@ -140,35 +140,63 @@ def fetch_remote_branches(remote: str) -> list[tuple[str, str, str]]:
     return branches
 
 
+PR_HISTORY_QUERY = """
+query($owner: String!, $name: String!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: 100, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) {
+      totalCount
+      pageInfo { hasNextPage endCursor }
+      nodes { number title url headRefName baseRefName state mergedAt closedAt isDraft }
+    }
+  }
+}
+"""
+
+
 def fetch_pull_requests(*, repo: str | None) -> list[PullRequestInfo]:
-    cmd = [
-        "pr",
-        "list",
-        "--state",
-        "all",
-        "--limit",
-        "500",
-        "--json",
-        "number,title,url,headRefName,baseRefName,state,mergedAt,closedAt,isDraft",
-    ]
-    if repo:
-        cmd.extend(["--repo", repo])
-    result = gh(*cmd)
-    payload = json.loads(result.stdout)
-    return [
-        PullRequestInfo(
-            number=item["number"],
-            title=item["title"],
-            url=item["url"],
-            head=item["headRefName"],
-            base=item["baseRefName"],
-            state=item["state"],
-            merged_at=item.get("mergedAt"),
-            closed_at=item.get("closedAt"),
-            is_draft=bool(item.get("isDraft")),
-        )
-        for item in payload
-    ]
+    owner, name = repo.split("/") if repo else ("{owner}", "{repo}")
+    field = "-f" if repo else "-F"  # Only inferred names need gh placeholder expansion.
+    result = gh(
+        "api", "graphql", "--paginate", "--slurp",
+        "-f", f"query={PR_HISTORY_QUERY}", field, f"owner={owner}", field, f"name={name}",
+    )
+    pages = json.loads(result.stdout)
+    if not isinstance(pages, list) or not pages:
+        raise ValueError("Missing pull request history")
+
+    # A missing PR could turn a closed, unmerged branch into a deletion candidate.
+    prs: dict[int, PullRequestInfo] = {}
+    try:
+        total = pages[0]["data"]["repository"]["pullRequests"]["totalCount"]
+        if type(total) is not int or total < 0:
+            raise ValueError("Invalid pull request count")
+        for index, page in enumerate(pages):
+            if page.get("errors"):
+                raise ValueError("GitHub returned partial pull request data")
+            connection = page["data"]["repository"]["pullRequests"]
+            more = index + 1 < len(pages)
+            if connection["totalCount"] != total or connection["pageInfo"]["hasNextPage"] is not more:
+                raise ValueError("Incomplete or changing pull request history")
+            if not isinstance(connection["nodes"], list):
+                raise ValueError("Missing pull request nodes")
+            for item in connection["nodes"]:
+                if not item["headRefName"] or item["state"] not in ("OPEN", "CLOSED", "MERGED"):
+                    raise ValueError("Invalid pull request head or state")
+                if (item["state"] == "MERGED") != bool(item["mergedAt"]):
+                    raise ValueError("Inconsistent pull request merge state")
+                number = item["number"]
+                if number in prs:
+                    raise ValueError("Duplicate pull request in history")
+                prs[number] = PullRequestInfo(
+                    number=number, title=item["title"], url=item["url"],
+                    head=item["headRefName"], base=item["baseRefName"], state=item["state"],
+                    merged_at=item["mergedAt"], closed_at=item["closedAt"], is_draft=item["isDraft"],
+                )
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise ValueError("Malformed pull request history") from exc
+    if len(prs) != total:
+        raise ValueError("Incomplete pull request history")
+    return list(prs.values())
 
 
 def select_pull_request(prs: list[PullRequestInfo]) -> PullRequestInfo | None:
@@ -281,11 +309,14 @@ def delete_safe_branches(*, repo: str, remote: str, statuses: list[BranchStatus]
     if len(urls) != 1 or not re.fullmatch(pattern, urls[0], re.IGNORECASE):
         raise ValueError("push destination does not match --repo")
 
-    # Older open PRs can fall outside the report's recent history window.
+    # Refresh open PR heads and bases immediately before deletion.
     active = gh("api", "--paginate", f"repos/{repo}/pulls?state=open&per_page=100",
                 "--jq", ".[] | .head.ref, .base.ref")
     protected = set(active.stdout.splitlines())
-    protected.add(gh("api", f"repos/{repo}", "--jq", ".default_branch").stdout.strip())
+    default = gh("api", f"repos/{repo}", "--jq", ".default_branch").stdout.strip()
+    if not default or default == "null":
+        raise ValueError("Missing default branch")
+    protected.add(default)
     deleted: list[str] = []
     for status in statuses:
         if status.action != "delete" or status.branch in protected:

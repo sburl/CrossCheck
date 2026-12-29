@@ -124,7 +124,12 @@ fi
 # Untracked scratch directory only. A symlink must not be followed, and a
 # tracked path must not be removed.
 if [ -d .tmp ] && [ ! -L .tmp ]; then
-    if tracked=$(git ls-files -- ':(icase).tmp') && [ -z "$tracked" ]; then
+    # Checkout exports pathspec options to hooks. Literal mode would
+    # silently treat the case-insensitive selector as a filename.
+    if tracked=$(
+        unset GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS
+        git ls-files -- ':(icase).tmp'
+    ) && [ -z "$tracked" ]; then
         echo "  🗑️  Cleaning .tmp directory..."
         find .tmp -mindepth 1 -maxdepth 1 -exec rm -rf {} +
     fi

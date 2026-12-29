@@ -594,6 +594,18 @@ test_postcheckout_preserves_tmp_on_index_error() {
         fail "Checkout removed tracked .TMP content"
     fi
 
+    setup_test_repo "checkout-literal"
+    install_postcheckout
+    mkdir -p .tmp
+    echo keep > .tmp/file
+    git add -f .tmp/file
+    CROSSCHECK_HOOK_ALLOW_UNMANAGED=1 git --literal-pathspecs checkout -q -b feat/literal
+    if [ -f .tmp/file ]; then
+        pass "Tracked .tmp content survived literal pathspec checkout"
+    else
+        fail "Literal pathspec checkout removed tracked .tmp content"
+    fi
+
     setup_test_repo "checkout-index"
     install_postcheckout
     mkdir -p .tmp bin

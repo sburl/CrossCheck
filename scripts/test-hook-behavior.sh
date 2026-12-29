@@ -734,7 +734,7 @@ EOF
     in_pid=$!
     ( cd "$outside" && exec ./pytest ) &
     out_pid=$!
-    ( exec python3 -c 'import time; time.sleep(30)' ) &
+    ( exec python3 -c 'pytest = 1; import time; time.sleep(30)' ) &
     py_pid=$!
     ( exec ./bin/pip install pytest ) &
     pip_pid=$!

@@ -50,9 +50,9 @@ fi
 echo "🔄 Branch switched: cleaning up environment"
 echo "  🧹 Killing orphan test processes in $repo_path..."
 
-# Match a test runner as argv0, or as the first non-flag argument after an
-# interpreter. Do not scan later arguments: "pip install pytest" and
-# "npm install jest" must survive a branch switch.
+# Match a test runner as argv0, or as a direct script or python -m pytest.
+# Unknown interpreter flags may take inline code or other values.
+# Do not scan later arguments of pip or npm installs.
 if command -v ps > /dev/null 2>&1; then
     pids=$(ps -axo pid=,command= | awk '
         function base(arg, parts, n) {
@@ -77,14 +77,10 @@ if command -v ps > /dev/null 2>&1; then
             if (!is_interp($2)) {
                 next
             }
-            for (i = 3; i <= NF; i++) {
-                if ($i ~ /^-/) {
-                    continue
-                }
-                if (is_runner($i)) {
-                    print $1
-                }
-                break
+            if ($3 == "-m" && base($2) ~ /^(python|Python)[0-9.]*$/ && $4 == "pytest") {
+                print $1
+            } else if ($3 !~ /^-/ && is_runner($3)) {
+                print $1
             }
         }
     ')

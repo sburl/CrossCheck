@@ -26,15 +26,6 @@ if ! gh auth status >/dev/null 2>&1; then
   exit 1
 fi
 
-# Rate limit guard: abort early if remaining quota is dangerously low.
-# Each repo can use up to 3 API calls (permissions check, ruleset list, ruleset create/collaborator).
-rate_remaining=$(gh api rate_limit --jq '.rate.remaining' 2>/dev/null || echo "999")
-if [ "$rate_remaining" -lt 50 ]; then
-  rate_reset=$(gh api rate_limit --jq '.rate.reset' 2>/dev/null || echo "unknown")
-  echo "ERROR: GitHub API rate limit too low (${rate_remaining} remaining, resets at ${rate_reset})" >&2
-  exit 1
-fi
-
 CUTOFF=$(date -u -d '25 hours ago' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null \
   || date -u -v-25H +%Y-%m-%dT%H:%M:%SZ)
 
@@ -113,17 +104,19 @@ echo "$REPOS_JSON" | jq -r '.[] | "\(.nameWithOwner)\t\(.createdAt)\t\(.viewerPe
     EXISTING=$(gh api "repos/$REPO/rulesets" --paginate --jq \
       ".[] | select(.name == \"$RULESET_NAME\") | .id" 2>/dev/null | head -n 1 || true)
 
-    if [ -n "$EXISTING" ]; then
-      echo "  Ruleset: OK"
-    elif [ -n "$PAYLOAD_FILE" ]; then
+  if [ -n "$EXISTING" ]; then
+    echo "  Ruleset: OK"
+  else
+    if [ -n "$PAYLOAD_FILE" ]; then
       if gh api "repos/$REPO/rulesets" --method POST --input "$PAYLOAD_FILE" \
           > /dev/null 2>&1; then
         echo "  Ruleset: created"
       else
         echo "  Ruleset: FAILED"
       fi
-    else
-      echo "  Ruleset: skipped (missing payload file $RULESET_FILE)"
+      else
+        echo "  Ruleset: skipped (missing payload file $RULESET_FILE)"
+      fi
     fi
   fi
 
@@ -140,10 +133,25 @@ echo "$REPOS_JSON" | jq -r '.[] | "\(.nameWithOwner)\t\(.createdAt)\t\(.viewerPe
       echo "  Collaborator: FAILED"
     fi
   fi
-
-  # Pace API calls to stay within GitHub rate limits (max ~5000/hour).
-  # 1-second sleep between repos keeps a 300-repo run well under the cap.
-  sleep 1
 done
+
+# ---------------------------------------------------------------------------
+# Supply-chain drift sync: ensure Dependabot cooldown is set across all repos.
+# Idempotent — skips repos that already have cooldown configured.
+# ---------------------------------------------------------------------------
+COOLDOWN_SCRIPT="$SCRIPT_DIR/install-dependabot-cooldown.sh"
+if [ -x "$COOLDOWN_SCRIPT" ]; then
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) — Dependabot cooldown sync starting"
+    # Public defaults 7/15, private defaults 10/20. Override via env if needed.
+    bash "$COOLDOWN_SCRIPT" \
+        --public-age-days "${COOLDOWN_PUBLIC_DAYS:-7}" \
+        --public-major-days "${COOLDOWN_PUBLIC_MAJOR_DAYS:-15}" \
+        --private-age-days "${COOLDOWN_PRIVATE_DAYS:-10}" \
+        --private-major-days "${COOLDOWN_PRIVATE_MAJOR_DAYS:-20}" 2>&1 \
+        | sed 's/^/  /'
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) — Dependabot cooldown sync finished"
+else
+    echo "  (cooldown sync skipped — $COOLDOWN_SCRIPT not found)"
+fi
 
 echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) — repo-setup-cron finished"

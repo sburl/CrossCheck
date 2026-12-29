@@ -146,7 +146,7 @@ query($owner: String!, $name: String!, $endCursor: String) {
     pullRequests(first: 100, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) {
       totalCount
       pageInfo { hasNextPage endCursor }
-      nodes { number title url headRefName baseRefName state mergedAt closedAt isDraft }
+      nodes { number title url isCrossRepository headRefName baseRefName state mergedAt closedAt isDraft }
     }
   }
 }
@@ -166,6 +166,7 @@ def fetch_pull_requests(*, repo: str | None) -> list[PullRequestInfo]:
 
     # A missing PR could turn a closed, unmerged branch into a deletion candidate.
     prs: dict[int, PullRequestInfo] = {}
+    fork_prs: set[int] = set()
     try:
         total = pages[0]["data"]["repository"]["pullRequests"]["totalCount"]
         if type(total) is not int or total < 0:
@@ -185,6 +186,10 @@ def fetch_pull_requests(*, repo: str | None) -> list[PullRequestInfo]:
                 if (item["state"] == "MERGED") != bool(item["mergedAt"]):
                     raise ValueError("Inconsistent pull request merge state")
                 number = item["number"]
+                if type(item["isCrossRepository"]) is not bool:
+                    raise ValueError("Unknown pull request head repository")
+                if item["isCrossRepository"]:
+                    fork_prs.add(number)
                 if number in prs:
                     raise ValueError("Duplicate pull request in history")
                 prs[number] = PullRequestInfo(
@@ -196,7 +201,9 @@ def fetch_pull_requests(*, repo: str | None) -> list[PullRequestInfo]:
         raise ValueError("Malformed pull request history") from exc
     if len(prs) != total:
         raise ValueError("Incomplete pull request history")
-    return list(prs.values())
+    # Count fork PRs for pagination integrity, but their refs belong to
+    # another repository even when their names match local branches.
+    return [pr for number, pr in prs.items() if number not in fork_prs]
 
 
 def select_pull_request(prs: list[PullRequestInfo]) -> PullRequestInfo | None:

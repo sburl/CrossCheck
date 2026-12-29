@@ -17,7 +17,7 @@ def pr(number, state, date):
 def history_page(numbers, total, more=False):
     nodes = [
         {
-            "number": n, "title": "test", "url": "url",
+            "number": n, "isCrossRepository": False, "title": "test", "url": "url",
             "headRefName": "feature" if n == 1 else f"other-{n}",
             "baseRefName": "main", "state": "CLOSED", "mergedAt": None,
             "closedAt": "2026-01-01T00:00:00Z", "isDraft": False,
@@ -37,6 +37,21 @@ class BranchHygieneTests(unittest.TestCase):
             committer_date="2026-01-01T00:00:00Z", stale_days=30,
             prs_by_head={"feature": list(prs)},
         )
+
+    @patch.object(hygiene, "gh")
+    def test_fork_merge_does_not_override_local_closed_pr(self, gh):
+        page = history_page([1, 2], 2)
+        fork = page["data"]["repository"]["pullRequests"]["nodes"][1]
+        fork.update(isCrossRepository=True, headRefName="feature", state="MERGED",
+                    mergedAt="2026-02-01T00:00:00Z", closedAt="2026-02-01T00:00:00Z")
+        gh.return_value.stdout = json.dumps([page])
+        prs = hygiene.fetch_pull_requests(repo="owner/repo")
+        self.assertEqual([pr.number for pr in prs], [1])
+        self.assertEqual(self.classify(*prs).classification, "review/closed-unmerged-pr")
+        fork["isCrossRepository"] = None
+        gh.return_value.stdout = json.dumps([page])
+        with self.assertRaises(ValueError):
+            hygiene.fetch_pull_requests(repo="owner/repo")
 
     @patch.object(hygiene, "fetch_remote_branches")
     @patch.object(hygiene, "gh")

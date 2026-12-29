@@ -140,7 +140,10 @@ for skill_dir in "$SOURCE_ROOT"/*; do
         exit "$publish_status"
       fi
     fi
-    rm -f "$CURRENT_SNAPSHOT" "$CURRENT_SNAPSHOT.crosscheck-identity" "$CURRENT_STAGE"
+    if [ -n "$CURRENT_SNAPSHOT" ]; then
+      rm -f "$CURRENT_SNAPSHOT" "$CURRENT_SNAPSHOT.crosscheck-identity"
+    fi
+    rm -f "$CURRENT_STAGE"
     CURRENT_SNAPSHOT=""
     CURRENT_STAGE=""
     CURRENT_PUBLISH_STARTED=0

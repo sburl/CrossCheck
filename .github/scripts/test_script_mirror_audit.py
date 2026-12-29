@@ -200,6 +200,27 @@ class ScriptMirrorAuditTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Missing required Codex skill entrypoint", result.stdout)
 
+    def test_codex_first_install_preserves_working_directory_identity_file(self) -> None:
+        root = self.fixture / "codex-install"
+        (root / "scripts").mkdir(parents=True)
+        shutil.copy(ROOT / "scripts/atomic-publish-file.py", root / "scripts/atomic-publish-file.py")
+        source = root / "codex/skills/example/SKILL.md"
+        source.parent.mkdir(parents=True)
+        source.write_text("# example\n", encoding="utf-8")
+        identity = self.fixture / ".crosscheck-identity"
+        identity.write_text("unrelated\n", encoding="utf-8")
+
+        result = subprocess.run(
+            ["bash", str(ROOT / "codex/scripts/sync-managed-codex-skills.sh"), str(root), str(self.home)],
+            cwd=self.fixture,
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.home / ".codex/skills/example/SKILL.md").read_bytes(), source.read_bytes())
+        self.assertEqual(identity.read_text(encoding="utf-8"), "unrelated\n")
+
     def test_codex_installer_skips_symlinked_skill_entrypoint(self) -> None:
         root = self.fixture / "codex-install"
         (root / "scripts").mkdir(parents=True)

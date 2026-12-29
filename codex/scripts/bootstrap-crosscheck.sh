@@ -296,7 +296,7 @@ echo ""
 echo "📝 Step 7: Install agents..."
 if [ -d "$CODEX_SOURCE_DIR/agents" ]; then
     mkdir -p "$HOME/.codex/agents"
-    if cp -r "$CODEX_SOURCE_DIR/agents/"* "$HOME/.codex/agents/" 2>/dev/null; then
+    if cp -R "$CODEX_SOURCE_DIR/agents/"* "$HOME/.codex/agents/" 2>/dev/null; then
         agent_count=$(ls "$HOME/.codex/agents/" 2>/dev/null | wc -l | tr -d ' ')
         echo "   ✅ Installed $agent_count agents to ~/.codex/agents/"
     else

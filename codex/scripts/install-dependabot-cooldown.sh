@@ -265,7 +265,7 @@ for repo in $(echo "$REPOS_JSON" | jq -r '.[].nameWithOwner'); do
     if remote_b64=$(gh api "repos/$repo/contents/.github/dependabot.yml" --jq '.content' 2>/dev/null); then
         has_existing=1
         existing_content=$(echo "$remote_b64" | base64 -d 2>/dev/null || echo "")
-        if echo "$existing_content" | grep -q "^[[:space:]]*cooldown:"; then
+        if grep -q "^[[:space:]]*cooldown:" <<< "$existing_content"; then
             has_existing_cooldown=1
         fi
     fi

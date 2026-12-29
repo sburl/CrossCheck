@@ -101,7 +101,7 @@ settings.write_text(json.dumps(json.loads(settings.read_text()), separators=(","
 PY
 HOOK_SETTINGS_INODE="$(python3 -c 'import os,sys; s=os.stat(sys.argv[1]); print(f"{s.st_dev}:{s.st_ino}")' "$SETTINGS")"
 HOOK_BACKUP_COUNT="$(find "$HOME/.crosscheck-recovery" -maxdepth 1 -name 'settings-*.bak' -type f 2>/dev/null | wc -l | tr -d ' ')"
-if ! "$INSTALLER" "$SETTINGS" "$HOOK" | grep -Fq 'already current'; then
+if ! "$INSTALLER" "$SETTINGS" "$HOOK" | grep -F 'already current' >/dev/null; then
   echo "installer did not report an unchanged semantic-settings no-op" >&2
   exit 1
 fi
@@ -319,7 +319,7 @@ if [ "$(cat "$PRIVATE_MODE_MARKER")" != "0o600" ] || [ "$(cat "$PRIVATE_SNAPSHOT
   echo "installer did not keep private settings and its intermediate file at mode 0600" >&2
   exit 1
 fi
-if find "$PRIVATE_SHARED_TMP" -mindepth 1 -print -quit | grep -q .; then
+if find "$PRIVATE_SHARED_TMP" -mindepth 1 -print -quit | grep . >/dev/null; then
   echo "installer left its private staged settings file in TMPDIR" >&2
   exit 1
 fi
@@ -343,7 +343,7 @@ for SETTINGS_SYNC in "$REPO_ROOT/scripts/sync-critical-settings.sh" \
     echo "$SETTINGS_SYNC did not keep settings snapshots and staged files private" >&2
     exit 1
   fi
-  if find "$PRIVATE_SHARED_TMP" -mindepth 1 -print -quit | grep -q .; then
+  if find "$PRIVATE_SHARED_TMP" -mindepth 1 -print -quit | grep . >/dev/null; then
     echo "$SETTINGS_SYNC left private intermediate files in TMPDIR" >&2
     exit 1
   fi
@@ -655,7 +655,7 @@ if [ "$(cat "$AGENT_RACE_HOME/.codex/AGENTS.md")" != "concurrent global instruct
   echo "Codex bootstrap lost the concurrent global instruction edit" >&2
   exit 1
 fi
-if find "$TEMP_DIR" -maxdepth 1 -name 'crosscheck-codex-agents.*' -print -quit | grep -q .; then
+if find "$TEMP_DIR" -maxdepth 1 -name 'crosscheck-codex-agents.*' -print -quit | grep . >/dev/null; then
   echo "Codex bootstrap left its private instruction snapshot or stage" >&2
   exit 1
 fi
@@ -698,8 +698,8 @@ PY
     exit 1
   fi
   if [ -e "$FAIL_SETTINGS" ] || [ -L "$FAIL_SETTINGS" ] \
-    || find "$FAIL_HOME" -maxdepth 2 -name '.crosscheck-settings.*' -print -quit | grep -q . \
-    || find "$TEMP_DIR" -maxdepth 1 -name 'crosscheck-codex-agents.*' -print -quit | grep -q .; then
+    || find "$FAIL_HOME" -maxdepth 2 -name '.crosscheck-settings.*' -print -quit | grep . >/dev/null \
+    || find "$TEMP_DIR" -maxdepth 1 -name 'crosscheck-codex-agents.*' -print -quit | grep . >/dev/null; then
     echo "$bootstrap bootstrap left a partially published settings file" >&2
     exit 1
   fi
@@ -793,7 +793,7 @@ SH
         cat "$TEMP_DIR/bootstrap-directory-race-$bootstrap.log" >&2
         exit 1
       fi
-      if [ ! -d "$RACE_SETTINGS" ] || find "$RACE_SETTINGS" -mindepth 1 -print -quit | grep -q .; then
+      if [ ! -d "$RACE_SETTINGS" ] || find "$RACE_SETTINGS" -mindepth 1 -print -quit | grep . >/dev/null; then
         echo "$bootstrap bootstrap wrote staged settings inside a concurrently created directory" >&2
         exit 1
       fi
@@ -810,11 +810,11 @@ SH
       jq -e '.concurrentWriter == "second edit"' "$RACE_SETTINGS" >/dev/null
     fi
   fi
-  if find "$RACE_HOME/.claude" -name 'settings.json.bootstrap.*' -print -quit | grep -q .; then
+  if find "$RACE_HOME/.claude" -name 'settings.json.bootstrap.*' -print -quit | grep . >/dev/null; then
     echo "$bootstrap bootstrap left a staged settings file after resolving a publish collision" >&2
     exit 1
   fi
-  if find "$RACE_HOME/.claude" -maxdepth 1 -name '.crosscheck-settings.*' -print -quit | grep -q .; then
+  if find "$RACE_HOME/.claude" -maxdepth 1 -name '.crosscheck-settings.*' -print -quit | grep . >/dev/null; then
     echo "$bootstrap bootstrap left its validated settings stage after resolving a publish collision" >&2
     exit 1
   fi
@@ -1108,7 +1108,7 @@ if HOME="$SYMLINK_NATIVE_HOME" PATH="$SYMLINK_NATIVE_BIN:$PATH" \
 fi
 if [ ! -e "$SYMLINK_NATIVE_MARKER" ] \
   || ! grep -Fq "Could not safely snapshot Codex skill file" "$SYMLINK_NATIVE_LOG" \
-  || find "$SYMLINK_NATIVE_OUTSIDE" -mindepth 1 -print -quit | grep -q .; then
+  || find "$SYMLINK_NATIVE_OUTSIDE" -mindepth 1 -print -quit | grep . >/dev/null; then
   echo "Codex native updater did not fail safely on a replacement .codex symlink" >&2
   cat "$SYMLINK_NATIVE_LOG" >&2
   exit 1
@@ -3696,7 +3696,7 @@ fi
 # macOS ships Bash 3.2 at /bin/bash. Keep this invocation explicit so empty
 # optional publish arguments stay safe under its set -u array semantics.
 if ! /bin/bash "$REPO_ROOT/scripts/sync-critical-settings.sh" \
-  "$CRITICAL_HOME/.claude/settings.json" --include-ask | grep -Fq 'already current'; then
+  "$CRITICAL_HOME/.claude/settings.json" --include-ask | grep -F 'already current' >/dev/null; then
   echo "critical settings updater failed under the system Bash" >&2
   exit 1
 fi
@@ -3715,7 +3715,7 @@ for SETTINGS_SYNC in "$REPO_ROOT/scripts/sync-critical-settings.sh" \
   "$REPO_ROOT/codex/scripts/sync-critical-settings.sh"; do
   sync_run=0
   while [ "$sync_run" -lt 3 ]; do
-    if ! TMPDIR="$TEMP_DIR" "$SETTINGS_SYNC" "$CRITICAL_HOME/.claude/settings.json" --include-ask | grep -Fq 'already current'; then
+    if ! TMPDIR="$TEMP_DIR" "$SETTINGS_SYNC" "$CRITICAL_HOME/.claude/settings.json" --include-ask | grep -F 'already current' >/dev/null; then
       echo "$SETTINGS_SYNC did not report an unchanged critical settings no-op" >&2
       exit 1
     fi

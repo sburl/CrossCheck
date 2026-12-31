@@ -228,15 +228,15 @@ fi
 
 # Re-scan for secrets in all changes since diff base
 if [ -n "$diff_base" ]; then
-    # Tightened generic scan: both = and : use the same broad match, then filter out
-    # member-access chains and function-call results (value immediately followed by
-    # '.' or '('), which are identifier references, not secret literals.
+    # Unquoted references (Identifier.member, function_name(...)) are blanked first.
+    # Only that value is removed, so a secret elsewhere on the line, a quoted value,
+    # or a dotted token containing digits or hyphens still matches.
     # Examples excluded: intakeToken: TelemetryIntakeToken.value (Swift keyword arg),
     #                    session_token = get_or_create_account_for_worker(...) (fn call).
     _added_lines=$(git diff "$diff_base"..HEAD 2>/dev/null | grep -E '^\+[^+]' || true)
     _secret_scan=$(echo "$_added_lines" | \
-        grep -iE "(api_key|apikey|password|secret|token)\s*[=:]\s*['\"]?(sk-|pk-|[a-zA-Z0-9_-]{20,})['\"]?" | \
-        grep -vE '[a-zA-Z0-9_-]{20,}[.(]' || true)
+        LC_ALL=C sed -E 's/([=:])[[:space:]]*[A-Za-z_]{20,}(\(|\.[A-Za-z_])/\1 REF /g' | \
+        grep -iE "(api_key|apikey|password|secret|token)\s*[=:]\s*['\"]?(sk-|pk-|[a-zA-Z0-9_-]{20,})['\"]?" || true)
     if [ -n "$_secret_scan" ]; then
         echo "  ❌ Possible secret detected in changes being pushed"
         echo "     Review carefully before pushing"

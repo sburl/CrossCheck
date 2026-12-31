@@ -558,6 +558,34 @@ test_prepush_unquoted_yaml_secret_still_blocks() {
     fi
 }
 
+test_prepush_secret_beside_reference_still_blocks() {
+    # The reference exemption must not hide a real secret on the same line, or a
+    # dotted token. Values are built from parts to avoid tripping repo hooks.
+    local kn="password" tn="token" value="Tr0ub4dor-Tr0ub4dor-9x" label line
+    local jwt="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0"
+    for label in quoted dotted reference; do
+        case "$label" in
+            quoted) line="$kn = \"$value\"  # see rotate_credentials_for_worker(req)" ;;
+            dotted) line="$tn = $jwt" ;;
+            reference) line="f($tn: TelemetryIntakeToken.value, $kn: \"$value\")" ;;
+        esac
+        setup_test_repo_with_remote "prepush-secret-beside-ref-$label"
+        printf '%s\n' "$line" > service.py
+        git add service.py
+        if git commit -m "feat: add service settings module" -q >/dev/null 2>&1; then
+            fail "pre-commit should block a real secret beside a reference ($label)"
+        else
+            pass "pre-commit blocks a real secret beside a reference ($label)"
+        fi
+        git commit -m "feat: add service settings module" -q --no-verify
+        if git push origin feat/test >/dev/null 2>&1; then
+            fail "pre-push should block a real secret beside a reference ($label)"
+        else
+            pass "pre-push blocks a real secret beside a reference ($label)"
+        fi
+    done
+}
+
 test_prepush_secret_rescan_blocks
 test_prepush_feature_branch_allowed
 test_prepush_provider_token_blocks
@@ -565,6 +593,7 @@ test_prepush_delete_branch_allowed
 test_prepush_swift_keyword_arg_fp_allowed
 test_prepush_function_call_result_fp_allowed
 test_prepush_unquoted_yaml_secret_still_blocks
+test_prepush_secret_beside_reference_still_blocks
 echo ""
 
 # ============================================================

@@ -38,13 +38,13 @@ fi
 echo "  🔒 Checking for secrets..."
 
 # Check for common API key patterns (only in added lines, not deletions).
-# Tightened: both = and : use the same broad match, then filter out member-access
-# chains and function-call results (value immediately followed by '.' or '('),
-# which are identifier references, not secret literals.
+# Unquoted references (Identifier.member, function_name(...)) are blanked first.
+# Only that value is removed, so a secret elsewhere on the line, a quoted value,
+# or a dotted token containing digits or hyphens still matches.
 _staged_added=$(echo "$CACHED_DIFF_CONTENT" | grep -E '^\+[^+]' || true)
 _staged_secret=$(echo "$_staged_added" | \
-    grep -iE "(api_key|apikey|password|secret|token|aws_access|private_key|bearer|auth|credential)\s*[=:]\s*['\"']?(sk-|pk-|[a-zA-Z0-9_-]{20,})['\"']?" | \
-    grep -vE '[a-zA-Z0-9_-]{20,}[.(]' || true)
+    LC_ALL=C sed -E 's/([=:])[[:space:]]*[A-Za-z_]{20,}(\(|\.[A-Za-z_])/\1 REF /g' | \
+    grep -iE "(api_key|apikey|password|secret|token|aws_access|private_key|bearer|auth|credential)\s*[=:]\s*['\"']?(sk-|pk-|[a-zA-Z0-9_-]{20,})['\"']?" || true)
 if [ -n "$_staged_secret" ]; then
     echo "  ❌ Possible secret detected in staged changes"
     echo "     Common patterns: API keys, tokens, passwords (20+ chars)"

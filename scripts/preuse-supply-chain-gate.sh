@@ -706,6 +706,10 @@ scan_code() {
             if [ "$escaped" != $'\n' ]; then
                 case "$escaped" in
                     ' '|$'\t') scan_emit $'\x07' ;;
+                    # An escaped separator is an argument, as in `find -exec ... \;`.
+                    ';') scan_emit $'\x08' ;;
+                    '|') scan_emit $'\x09' ;;
+                    '&') scan_emit $'\x0b' ;;
                     *) scan_emit "$escaped" ;;
                 esac
                 SCAN_WORD_GLUE=$((SCAN_I + 2))
@@ -942,6 +946,9 @@ collect_simple_command_scripts() {
                             word_unquote "${WORDS[$i]}"
                             scan_add_embedded_script "$WORD_VALUE"
                         fi
+                        # Later words are positional arguments. Only find can
+                        # start another command, with a second -exec.
+                        [ "$SEG_EXEC" = "find" ] || return 0
                         break
                     elif [ "$word" = "<<<" ] && [ $((i + 1)) -lt "$n" ]; then
                         word_unquote "${WORDS[$((i + 1))]}"
@@ -968,7 +975,7 @@ collect_simple_command_scripts() {
 }
 
 collect_embedded_shell_scripts() {
-    local text="$1" line token word base i n previous previous_sink first payload simple
+    local text="$1" line token word base i n previous previous_sink first payload simple piped
     previous_sink=0
     while IFS= read -r line; do
         segment_command_words "$line"
@@ -1008,12 +1015,19 @@ collect_embedded_shell_scripts() {
                 done
                 ;;
         esac
-        split_segments "$line"
+        # Mark the segment after a real pipe. Output of `echo x; bash` or
+        # `echo x & bash` never reaches the shell.
+        token=${line//||/;}
+        token=${token//|&/|}
+        token=${token//>|/>}
+        split_segments "${token//|/|$'\x0f'}"
         previous=""
         for token in "${SEGMENTS[@]}"; do
+            piped=0
+            case "$token" in $'\x0f'*) piped=1; token=${token#?} ;; esac
             segment_command_words "$token"
             n=${#WORDS[@]}
-            if [ -n "$previous" ] && [ "$n" -gt 0 ]; then
+            if [ "$piped" -eq 1 ] && [ -n "$previous" ] && [ "$n" -gt 0 ]; then
                 # Only the receiver's executable, or the command a wrapper runs,
                 # reads the piped text as code. `grep bash` does not.
                 local receiver_shell=0

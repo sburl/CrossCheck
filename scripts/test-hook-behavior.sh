@@ -778,6 +778,13 @@ test_supply_gate_review_regressions() {
     supply_gate_expect_block 'redirection before the subcommand' 'pip 2> log install foo'
     supply_gate_expect_block 'npm install&>log' 'npm install&>log'
     supply_gate_expect_allow 'npm ci>log' 'npm ci>log 2>&1'
+    supply_gate_expect_allow 'text then a separate shell' "echo 'pip install foo'; bash </dev/null"
+    supply_gate_expect_allow 'background text then a separate shell' "echo 'pip install foo' & bash </dev/null"
+    supply_gate_expect_block 'pipe with stderr into bash' "echo 'pip install foo' |& bash"
+    supply_gate_expect_allow 'positional arguments after a -c script' "bash -c 'printf \"%s\\n\" \"\$1\"' _ bash -c 'pip install foo'"
+    supply_gate_expect_block 'second find -exec shell' "find . -exec true \\; -exec bash -c 'pip install foo' \\;"
+    supply_gate_expect_block 'find -exec shell after another shell' "find . -exec bash -c 'ls' \\; -exec bash -c 'pip install foo' \\;"
+    supply_gate_expect_allow 'escaped semicolon in text' 'echo foo\; pip install x'
 }
 
 test_supply_gate_blocks_real_pip_install() {

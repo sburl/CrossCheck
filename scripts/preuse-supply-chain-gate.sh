@@ -151,7 +151,7 @@ scan_skip_single() {
         case "$c" in
             ' '|$'\t') scan_emit $'\x07' ;;
             ';') scan_emit $'\x08' ;;
-            '|') scan_emit $'\x09' ;;
+            '|') scan_emit $'\x10' ;;
             '&') scan_emit $'\x0b' ;;
             $'\n') scan_emit $'\x0c' ;;
             *) scan_emit "$c" ;;
@@ -177,7 +177,7 @@ scan_skip_dollar_single() {
         case "$c" in
             ' '|$'\t') scan_emit $'\x07' ;;
             ';') scan_emit $'\x08' ;;
-            '|') scan_emit $'\x09' ;;
+            '|') scan_emit $'\x10' ;;
             '&') scan_emit $'\x0b' ;;
             $'\n') scan_emit $'\x0c' ;;
             *) scan_emit "$c" ;;
@@ -223,7 +223,7 @@ scan_double() {
         case "$c" in
             ' '|$'\t') scan_emit $'\x07' ;;
             ';') scan_emit $'\x08' ;;
-            '|') scan_emit $'\x09' ;;
+            '|') scan_emit $'\x10' ;;
             '&') scan_emit $'\x0b' ;;
             $'\n') scan_emit $'\x0c' ;;
             *) scan_emit "$c" ;;
@@ -352,11 +352,14 @@ scan_read_line() {
 }
 
 heredoc_receiver() {
-    local header="$1" seg i n word base first python_index
+    local header="$1" seg i n word base first python_index override
     HEREDOC_SHELL=0
     HEREDOC_PYTHON=0
+    # Set when an interpreter without SAFE_INSTALL_OVERRIDE=1 reads the body.
+    HEREDOC_UNAUTHORIZED=0
     if [ "$SCAN_SUBSTITUTION_SINK" -eq 1 ] && [[ "$header" = *"cat <<"* ]]; then
         HEREDOC_SHELL=1
+        HEREDOC_UNAUTHORIZED=1
     fi
     split_segments "$header"
     for seg in "${SEGMENTS[@]}"; do
@@ -369,26 +372,35 @@ heredoc_receiver() {
             word_unquote "${WORDS[1]:-}"
             if [ "$WORD_VALUE" = "/dev/stdin" ] || [ "$WORD_VALUE" = "-" ]; then
                 HEREDOC_SHELL=1
+                HEREDOC_UNAUTHORIZED=1
             fi
         fi
         if [ "$first" = "cat" ] && [ "$SCAN_SUBSTITUTION_SINK" -eq 1 ]; then
             HEREDOC_SHELL=1
+            HEREDOC_UNAUTHORIZED=1
         fi
         if prose_command "$first"; then
             [ "$HEREDOC_SHELL" -eq 1 ] || continue
         fi
+        override=0
         for ((i = 0; i < n; i++)); do
             word_unquote "${WORDS[$i]}"
             word=$WORD_VALUE
+            if [ "$word" = "SAFE_INSTALL_OVERRIDE=1" ]; then
+                override=1
+                continue
+            fi
             base=${word##*/}
             case "$base" in
                 sh|bash|dash|zsh|ksh|ash|fish)
                 HEREDOC_SHELL=1
+                [ "$override" -eq 1 ] || HEREDOC_UNAUTHORIZED=1
                 break
                 ;;
                 cat)
                 if [ "$SCAN_SUBSTITUTION_SINK" -eq 1 ]; then
                     HEREDOC_SHELL=1
+                    HEREDOC_UNAUTHORIZED=1
                     break
                 fi
                 ;;
@@ -399,6 +411,7 @@ heredoc_receiver() {
                     word=$WORD_VALUE
                     if [ "$word" = "-" ]; then
                         HEREDOC_PYTHON=1
+                        [ "$override" -eq 1 ] || HEREDOC_UNAUTHORIZED=1
                         break
                     fi
                     python_index=$((python_index + 1))
@@ -554,6 +567,10 @@ scan_consume_heredocs() {
         receiver=none
         [ "$HEREDOC_SHELL" -eq 1 ] && receiver=shell
         [ "$HEREDOC_PYTHON" -eq 1 ] && receiver=python
+        # The override covers the interpreter it is set on, so its script is not
+        # inspected. Substitutions in an unquoted body run in the outer shell
+        # and are still collected below.
+        [ "$HEREDOC_UNAUTHORIZED" -eq 1 ] || receiver=none
     fi
     while scan_peek_heredoc; do
         local delim="$HD_DELIM"
@@ -708,7 +725,7 @@ scan_code() {
                     ' '|$'\t') scan_emit $'\x07' ;;
                     # An escaped separator is an argument, as in `find -exec ... \;`.
                     ';') scan_emit $'\x08' ;;
-                    '|') scan_emit $'\x09' ;;
+                    '|') scan_emit $'\x10' ;;
                     '&') scan_emit $'\x0b' ;;
                     *) scan_emit "$escaped" ;;
                 esac
@@ -900,11 +917,33 @@ segment_executable() {
     SEG_EXEC_INDEX=$i
 }
 
+# Step past wrappers that only run the next word, starting at index $1. Sets
+# UNWRAPPED_INDEX. Any option stops the walk: it may take a value, so the word
+# after it is not known to be the command.
+unwrap_command() {
+    local i="$1" n=${#WORDS[@]} base
+    while [ "$i" -lt "$n" ]; do
+        word_unquote "${WORDS[$i]}"
+        base=${WORD_VALUE##*/}
+        case "$base" in
+            env)
+                i=$((i + 1))
+                while [ "$i" -lt "$n" ] && word_is_assignment "${WORDS[$i]}"; do
+                    i=$((i + 1))
+                done
+                ;;
+            sudo|doas|command|builtin|exec|nohup|setsid|nice|time) i=$((i + 1)) ;;
+            *) break ;;
+        esac
+    done
+    UNWRAPPED_INDEX=$i
+}
+
 word_unquote() {
     local word="$1"
     word="${word//$'\x07'/ }"
     word="${word//$'\x08'/;}"
-    word="${word//$'\x09'/|}"
+    word="${word//$'\x10'/|}"
     word="${word//$'\x0b'/&}"
     word="${word//$'\x0c'/$'\n'}"
     word="${word//$'\x06'/}"
@@ -981,13 +1020,17 @@ collect_embedded_shell_scripts() {
         segment_command_words "$line"
         n=${#WORDS[@]}
         first=""
-        if [ "$n" -gt 0 ]; then
-            word_unquote "${WORDS[0]}"
-            first=${WORD_VALUE##*/}
+        if [ "$previous_sink" -eq 1 ]; then
+            segment_executable
+            unwrap_command "$SEG_EXEC_INDEX"
+            if [ "$UNWRAPPED_INDEX" -lt "$n" ]; then
+                word_unquote "${WORDS[$UNWRAPPED_INDEX]}"
+                first=${WORD_VALUE##*/}
+            fi
         fi
         if [ "$previous_sink" -eq 1 ] && [[ "$first" =~ ^(echo|printf)$ ]]; then
             payload=""
-            local payload_start=1
+            local payload_start=$((UNWRAPPED_INDEX + 1))
             for ((i = payload_start; i < n; i++)); do
                 word_unquote "${WORDS[$i]}"
                 [ -n "$payload" ] && payload+=" "
@@ -1045,12 +1088,15 @@ collect_embedded_shell_scripts() {
                 fi
                 if [ "$receiver_shell" -eq 1 ]; then
                     segment_command_words "$previous"
-                    if [ "${#WORDS[@]}" -gt 1 ]; then
-                        word_unquote "${WORDS[0]}"
-                        if [[ "$WORD_VALUE" =~ ^(echo|printf|cat)$ ]]; then
+                    segment_executable
+                    unwrap_command "$SEG_EXEC_INDEX"
+                    if [ "$UNWRAPPED_INDEX" -lt "${#WORDS[@]}" ]; then
+                        word_unquote "${WORDS[$UNWRAPPED_INDEX]}"
+                        first=${WORD_VALUE##*/}
+                        if [[ "$first" =~ ^(echo|printf|cat)$ ]]; then
                             token=""
-                            local payload_start=1
-                            if [ "$WORD_VALUE" = "cat" ]; then
+                            local payload_start=$((UNWRAPPED_INDEX + 1))
+                            if [ "$first" = "cat" ]; then
                                 while [ "$payload_start" -lt "${#WORDS[@]}" ]; do
                                     word_unquote "${WORDS[$payload_start]}"
                                     if [ "$WORD_VALUE" = "<<<" ]; then
@@ -1289,6 +1335,12 @@ classify_segment() {
             fi
             ;;
     esac
+    # `env printf ... pip install` still only prints.
+    unwrap_command "$i"
+    if [ "$UNWRAPPED_INDEX" -gt "$i" ] && [ "$UNWRAPPED_INDEX" -lt "$n" ]; then
+        word_unquote "${WORDS[$UNWRAPPED_INDEX]}"
+        prose_command "${WORD_VALUE##*/}" && return 0
+    fi
     scan_trailing_managers "$rest_start" "$seg"
     return $?
 }

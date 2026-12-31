@@ -1112,6 +1112,20 @@ test_supply_gate_review_regressions() {
     supply_gate_expect_block 'second find -exec shell' "find . -exec true \\; -exec bash -c 'pip install foo' \\;"
     supply_gate_expect_block 'find -exec shell after another shell' "find . -exec bash -c 'ls' \\; -exec bash -c 'pip install foo' \\;"
     supply_gate_expect_allow 'escaped semicolon in text' 'echo foo\; pip install x'
+    supply_gate_expect_allow "wrapped printf arguments are prose" "env printf '%s\n' pip 'install'"
+    supply_gate_expect_allow "nested wrappers around echo are prose" "sudo env A=1 echo pip install foo"
+    supply_gate_expect_block "wrapped manager still blocks" "sudo env A=1 pip install foo"
+    supply_gate_expect_block "wrapper option value is not the command" "sudo -u printf pip install foo"
+    supply_gate_expect_block "wrapped echo piped to a shell" "env echo pip install foo | bash"
+    supply_gate_expect_block "wrapped echo in a shell substitution" 'bash -c "$(env echo pip install foo)"'
+    supply_gate_expect_allow "quoted pipe stays inside its word" "git commit -m 'pip|install'"
+    supply_gate_expect_block "quoted pipe inside a shell script" "bash -c 'true|pip install foo'"
+    supply_gate_expect_allow "override covers its heredoc script" $'SAFE_INSTALL_OVERRIDE=1 bash <<\'EOF\'\npip install foo\nEOF'
+    supply_gate_expect_allow "env override covers its heredoc script" $'env SAFE_INSTALL_OVERRIDE=1 bash <<\'EOF\'\npip install foo\nEOF'
+    supply_gate_expect_block "override skips heredoc body substitutions" $'SAFE_INSTALL_OVERRIDE=1 bash <<EOF\n$(pip install foo)\nEOF'
+    supply_gate_expect_block "override on another command does not cover heredoc" $'SAFE_INSTALL_OVERRIDE=1 true; bash <<\'EOF\'\npip install foo\nEOF'
+    supply_gate_expect_block "override on cat does not cover piped shell" $'SAFE_INSTALL_OVERRIDE=1 cat <<\'EOF\' | bash\npip install foo\nEOF'
+    supply_gate_expect_block "override does not cover later commands" $'SAFE_INSTALL_OVERRIDE=1 bash <<\'EOF\'\ntrue\nEOF\npip install foo'
 }
 
 test_supply_gate_blocks_real_pip_install() {

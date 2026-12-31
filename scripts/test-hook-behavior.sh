@@ -747,6 +747,39 @@ supply_gate_expect_block() {
     fi
 }
 
+supply_gate_expect_allow() {
+    local label="$1" command="$2"
+    supply_gate_run "$command"
+    if [ "$GATE_STATUS" -eq 0 ]; then
+        pass "$label"
+    else
+        fail "$label should be allowed (status=$GATE_STATUS)"
+    fi
+}
+
+# Review findings on GIT-6494 (PR #158): each case was a bypass or a false block.
+test_supply_gate_review_regressions() {
+    supply_gate_expect_block 'bash -c after a text command' "true && bash -c 'cd /tmp; pip install foo'"
+    supply_gate_expect_block 'bash -c inside an if body' "if true; then bash -c 'pip install foo'; fi"
+    supply_gate_expect_block 'eval substitution after a text command' "true && eval \"\$(echo 'pip install foo')\""
+    supply_gate_expect_block 'multiline heredoc $(...)' "$(printf '%s\n' 'cat <<EOF' '$(' 'pip install foo' ')' 'EOF')"
+    supply_gate_expect_block 'multiline heredoc backticks' "$(printf '%s\n' 'cat <<EOF' '`' 'pip install foo' '`' 'EOF')"
+    supply_gate_expect_allow 'multiline $(...) in a quoted heredoc' "$(printf '%s\n' "cat <<'EOF'" '$(' 'pip install foo' ')' 'EOF')"
+    supply_gate_expect_allow 'pipe into grep bash' "echo 'pip install foo' | grep bash"
+    supply_gate_expect_block 'pipe into sudo bash' "echo 'pip install foo' | sudo bash"
+    supply_gate_expect_block 'pipe into env bash' "echo 'pip install foo' | FOO=1 env bash -s"
+    supply_gate_expect_allow 'override on eval' "SAFE_INSTALL_OVERRIDE=1 eval 'pip install foo'"
+    supply_gate_expect_block 'override on an earlier command only' "SAFE_INSTALL_OVERRIDE=1 true && bash -c 'pip install foo'"
+    supply_gate_expect_block 'escaped space before a hash' 'echo foo\ #; pip install x'
+    supply_gate_expect_block 'line continuation before a hash' "$(printf '%s\n' 'echo foo\' '#; pip install x')"
+    supply_gate_expect_allow 'comment after a line continuation' "$(printf '%s\n' 'echo foo \' '# pip install x')"
+    supply_gate_expect_block 'npm install>log' 'npm install>/tmp/install.log'
+    supply_gate_expect_block 'pip install>log pkg' 'pip install>/tmp/install.log requests'
+    supply_gate_expect_block 'redirection before the subcommand' 'pip 2> log install foo'
+    supply_gate_expect_block 'npm install&>log' 'npm install&>log'
+    supply_gate_expect_allow 'npm ci>log' 'npm ci>log 2>&1'
+}
+
 test_supply_gate_blocks_real_pip_install() {
     supply_gate_run "pip install foo"
     if [ "$GATE_STATUS" -eq 2 ] && printf '%s\n' "$GATE_OUTPUT" | grep -q "Parsed action: pip install foo"; then
@@ -1133,6 +1166,7 @@ test_supply_gate_blocks_install_after_safe_command
 test_supply_gate_override_must_be_assignment
 test_supply_gate_blocks_command_substitution
 test_supply_gate_blocks_structured_installs
+test_supply_gate_review_regressions
 echo ""
 
 # ============================================================

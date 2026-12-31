@@ -35,6 +35,7 @@ SCAN_I=0
 SCAN_OUT=""
 SCAN_BUF=()
 SCAN_DEPTH=0
+SCAN_WORD_GLUE=-1
 SCAN_SUBSTITUTION_SINK=0
 H_DELIM=()
 H_QUOTED=()
@@ -86,6 +87,7 @@ scan_append_literal_gap() {
 scan_load() {
     local s="$1"
     SCAN_CHARS=()
+    SCAN_WORD_GLUE=-1
     local n=${#s}
     if [ "$n" -gt 0 ]; then
         if [ "$n" -lt 2000 ]; then
@@ -452,10 +454,15 @@ end_of_parens() {
     done
 }
 
-collect_line_commands() {
-    local line="$1" i=0 c nxt j len
+collect_body_commands() {
+    local line="$1" i=0 c nxt j len rest plain
     local n=${#line}
     while [ "$i" -lt "$n" ]; do
+        # Jump over literal text. Walking long bodies one character is slow.
+        rest=${line:i}
+        plain=${rest%%[\\\$\`]*}
+        i=$((i + ${#plain}))
+        [ "$i" -lt "$n" ] || break
         c=${line:i:1}
         if [ "$c" = '\' ]; then
             i=$((i + 2))
@@ -556,18 +563,14 @@ scan_consume_heredocs() {
                 break
             fi
             body+="$SCAN_LINE"$'\n'
-            if [ "$quoted" = "0" ] && [ -n "$SCAN_LINE" ]; then
-                # Unquoted body: quotes are literal, but $(...) and backticks run.
-                # Lines with neither must not snapshot the outer character array.
-                case "$SCAN_LINE" in
-                    *'$('*|*'`'*) ;;
-                    *) continue ;;
-                esac
-                # Collect the snippet and scan it after the outer walk.
-                # Copying SCAN_CHARS once per line is quadratic.
-                collect_line_commands "$SCAN_LINE"
-            fi
         done
+        # Unquoted body: quotes are literal, but $(...) and backticks run, and a
+        # substitution may span lines. Snippets are scanned after the outer walk.
+        if [ "$quoted" = "0" ]; then
+            case "$body" in
+                *'$('*|*'`'*) collect_body_commands "$body" ;;
+            esac
+        fi
         # EOF before the delimiter: drop it so the loop cannot spin.
         if [ "$closed" -eq 0 ] && scan_peek_heredoc; then
             scan_drop_peeked_heredoc
@@ -614,8 +617,12 @@ scan_expansions_only() {
     done
 }
 
-# '#' starts a comment only at a word boundary. A quote glued on does not.
+# '#' starts a comment only at a word boundary. A quote glued on does not, and
+# neither does an escaped character: `foo\ #` is one word.
 scan_comment_starts() {
+    if [ "$SCAN_I" -eq "$SCAN_WORD_GLUE" ]; then
+        return 1
+    fi
     if [ "$SCAN_I" -eq 0 ]; then
         return 0
     fi
@@ -624,6 +631,25 @@ scan_comment_starts() {
         [[:space:]]|'|'|'&'|';'|'('|'<'|'>') return 0 ;;
         *) return 1 ;;
     esac
+}
+
+# Give an unquoted redirection its own word, so `install>log` is not one word.
+# A file-descriptor number stays attached to its operator: `2>log`.
+scan_emit_redirection() {
+    local op="$1" j=$((SCAN_I - 1))
+    while [ "$j" -ge 0 ] && [[ "${SCAN_CHARS[$j]}" = [0-9] ]]; do
+        j=$((j - 1))
+    done
+    if [ "$j" -eq $((SCAN_I - 1)) ]; then
+        op=" $op"
+    elif [ "$j" -ge 0 ]; then
+        case "${SCAN_CHARS[$j]}" in
+            [[:space:]]|'|'|'&'|';'|'('|'<'|'>') ;;
+            *) op=" $op" ;;
+        esac
+    fi
+    scan_emit "$op"
+    SCAN_I=$((SCAN_I + ${#1}))
 }
 
 scan_code() {
@@ -664,6 +690,10 @@ scan_code() {
                     ' '|$'\t') scan_emit $'\x07' ;;
                     *) scan_emit "$escaped" ;;
                 esac
+                SCAN_WORD_GLUE=$((SCAN_I + 2))
+            elif ! scan_comment_starts; then
+                # A line continuation joins the word before it to what follows.
+                SCAN_WORD_GLUE=$((SCAN_I + 2))
             fi
             SCAN_I=$((SCAN_I + 2))
             continue
@@ -731,6 +761,10 @@ scan_code() {
             SCAN_SUBSTITUTION_SINK=$previous_sink
             continue
         fi
+        case "$c$next" in
+            '&>'|'>>'|'>&'|'<>'|'<&') scan_emit_redirection "$c$next"; continue ;;
+            '>'*|'<'*) scan_emit_redirection "$c"; continue ;;
+        esac
         if [ "$c" = $'\n' ]; then
             scan_emit $'\n'
             SCAN_I=$((SCAN_I + 1))
@@ -777,6 +811,73 @@ segment_command_words() {
     IFS=$old_ifs
 }
 
+# Drop redirections from WORDS so they cannot sit between a command and its
+# arguments. Quoted operators start with a quote marker and are kept.
+# "keep-herestring" leaves `<<< text` for callers that inspect it.
+strip_redirections() {
+    local keep="${1:-}" word skip=0 kept=()
+    local re='^[0-9]*(&>|>>|>&|<>|<&|<<<|>|<)(.*)$'
+    for word in "${WORDS[@]+"${WORDS[@]}"}"; do
+        if [ "$skip" -eq 1 ]; then
+            skip=0
+            # `&>> log` reaches here as `&>` then `>`.
+            [[ "$word" =~ $re ]] && [ -z "${BASH_REMATCH[2]}" ] && skip=1
+            continue
+        fi
+        if [ "$keep" = "keep-herestring" ] && [ "$word" = "<<<" ]; then
+            kept+=("$word")
+            continue
+        fi
+        if [[ "$word" =~ $re ]]; then
+            [ -z "${BASH_REMATCH[2]}" ] && skip=1
+            continue
+        fi
+        kept+=("$word")
+    done
+    WORDS=("${kept[@]+"${kept[@]}"}")
+}
+
+is_shell_name() {
+    case "$1" in
+        sh|bash|dash|zsh|ksh|ash|fish) return 0 ;;
+    esac
+    return 1
+}
+
+# Commands that run another command named in their arguments.
+is_command_wrapper() {
+    case "$1" in
+        sudo|doas|env|command|exec|builtin|timeout|nice|ionice|nohup|setsid|stdbuf|time|xargs|parallel|flock|chroot|unshare|arch|caffeinate|busybox|script|ssh|su|watch|docker|podman|kubectl|find|git|conda|pixi|pyenv|direnv|bundle|nix)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# Find the executable in WORDS. Sets SEG_EXEC, SEG_EXEC_INDEX and SEG_OVERRIDE.
+segment_executable() {
+    local i=0 n=${#WORDS[@]}
+    SEG_EXEC=""
+    SEG_OVERRIDE=0
+    while [ "$i" -lt "$n" ]; do
+        word_unquote "${WORDS[$i]}"
+        if word_is_assignment "${WORDS[$i]}"; then
+            [ "$WORD_VALUE" = "SAFE_INSTALL_OVERRIDE=1" ] && SEG_OVERRIDE=1
+            i=$((i + 1))
+            continue
+        fi
+        case "$WORD_VALUE" in
+            if|then|else|elif|for|do|while|until|case|select|'!'|'('|')'|'{'|'}'|coproc)
+                i=$((i + 1))
+                continue
+                ;;
+        esac
+        SEG_EXEC=${WORD_VALUE##*/}
+        break
+    done
+    SEG_EXEC_INDEX=$i
+}
+
 word_unquote() {
     local word="$1"
     word="${word//$'\x07'/ }"
@@ -788,22 +889,73 @@ word_unquote() {
     WORD_VALUE="$word"
 }
 
+# Queue the script text one simple command hands to a shell. Each command in a
+# list is checked on its own, so `true && bash -c '...'` is not skipped.
+collect_simple_command_scripts() {
+    local i n word base token
+    segment_command_words "$1"
+    strip_redirections keep-herestring
+    n=${#WORDS[@]}
+    segment_executable
+    [ "$SEG_OVERRIDE" -eq 1 ] && return 0
+    case "$SEG_EXEC" in
+        eval|source|.) ;;
+        *) is_shell_name "$SEG_EXEC" || is_command_wrapper "$SEG_EXEC" || return 0 ;;
+    esac
+    i=$SEG_EXEC_INDEX
+    while [ "$i" -lt "$n" ]; do
+        word_unquote "${WORDS[$i]}"
+        word=$WORD_VALUE
+        # `env SAFE_INSTALL_OVERRIDE=1 bash -c ...` is an explicit override too.
+        if [ "$word" = "SAFE_INSTALL_OVERRIDE=1" ] && word_is_assignment "${WORDS[$i]}"; then
+            return 0
+        fi
+        base=${word##*/}
+        case "$base" in
+            sh|bash|dash|zsh|ksh|ash|fish)
+                i=$((i + 1))
+                while [ "$i" -lt "$n" ]; do
+                    word_unquote "${WORDS[$i]}"
+                    word=$WORD_VALUE
+                    if [ "$word" = "-c" ] || [ "$word" = "--command" ] || [[ "$word" =~ ^-[^-]*c ]]; then
+                        i=$((i + 1))
+                        if [ "${WORDS[$i]:-}" = "--" ]; then i=$((i + 1)); fi
+                        if [ "$i" -lt "$n" ]; then
+                            word_unquote "${WORDS[$i]}"
+                            scan_add_embedded_script "$WORD_VALUE"
+                        fi
+                        break
+                    elif [ "$word" = "<<<" ] && [ $((i + 1)) -lt "$n" ]; then
+                        word_unquote "${WORDS[$((i + 1))]}"
+                        scan_add_embedded_script "$WORD_VALUE"
+                        break
+                    fi
+                    i=$((i + 1))
+                done
+                ;;
+            eval|source|.|su|script|ssh|watch)
+                token=""
+                i=$((i + 1))
+                while [ "$i" -lt "$n" ]; do
+                    word_unquote "${WORDS[$i]}"
+                    [ -n "$token" ] && token+=" "
+                    token+="$WORD_VALUE"
+                    i=$((i + 1))
+                done
+                [ -n "$token" ] && scan_add_embedded_script "$token"
+                ;;
+        esac
+        i=$((i + 1))
+    done
+}
+
 collect_embedded_shell_scripts() {
-    local text="$1" line token word base i n previous previous_sink first payload line_override
+    local text="$1" line token word base i n previous previous_sink first payload simple
     previous_sink=0
     while IFS= read -r line; do
         segment_command_words "$line"
         n=${#WORDS[@]}
         first=""
-        line_override=0
-        for ((i = 0; i < n; i++)); do
-            word_unquote "${WORDS[$i]}"
-            if word_is_assignment "${WORDS[$i]}"; then
-                [ "$WORD_VALUE" = "SAFE_INSTALL_OVERRIDE=1" ] && line_override=1
-            else
-                break
-            fi
-        done
         if [ "$n" -gt 0 ]; then
             word_unquote "${WORDS[0]}"
             first=${WORD_VALUE##*/}
@@ -821,10 +973,15 @@ collect_embedded_shell_scripts() {
             fi
             previous_sink=0
         fi
-        case "$first" in
+        # A substitution that ends this line belongs to its last simple command.
+        split_segments "$line"
+        segment_command_words "${SEGMENTS[$((${#SEGMENTS[@]} - 1))]}"
+        n=${#WORDS[@]}
+        segment_executable
+        case "$SEG_EXEC" in
             eval|source|.) previous_sink=1 ;;
             sh|bash|dash|zsh|ksh|ash|fish)
-                for ((i = 1; i < n; i++)); do
+                for ((i = SEG_EXEC_INDEX + 1; i < n; i++)); do
                     word_unquote "${WORDS[$i]}"
                     if [ "$WORD_VALUE" = "-c" ] || [ "$WORD_VALUE" = "--command" ] || [[ "$WORD_VALUE" =~ ^-[^-]*c ]] || [[ "$WORD_VALUE" = *$'\x0d'* ]]; then
                         previous_sink=1
@@ -839,15 +996,21 @@ collect_embedded_shell_scripts() {
             segment_command_words "$token"
             n=${#WORDS[@]}
             if [ -n "$previous" ] && [ "$n" -gt 0 ]; then
+                # Only the receiver's executable, or the command a wrapper runs,
+                # reads the piped text as code. `grep bash` does not.
                 local receiver_shell=0
-                for ((i = 0; i < n; i++)); do
-                    word_unquote "${WORDS[$i]}"
-                    base=${WORD_VALUE##*/}
-                    if [[ "$base" =~ ^(sh|bash|dash|zsh|ksh|ash|fish)$ ]]; then
-                        receiver_shell=1
-                        break
-                    fi
-                done
+                segment_executable
+                if is_shell_name "$SEG_EXEC"; then
+                    receiver_shell=1
+                elif is_command_wrapper "$SEG_EXEC"; then
+                    for ((i = SEG_EXEC_INDEX + 1; i < n; i++)); do
+                        word_unquote "${WORDS[$i]}"
+                        if is_shell_name "${WORD_VALUE##*/}"; then
+                            receiver_shell=1
+                            break
+                        fi
+                    done
+                fi
                 if [ "$receiver_shell" -eq 1 ]; then
                     segment_command_words "$previous"
                     if [ "${#WORDS[@]}" -gt 1 ]; then
@@ -877,60 +1040,9 @@ collect_embedded_shell_scripts() {
             fi
             previous="$token"
         done
-        segment_command_words "$line"
-        n=${#WORDS[@]}
-        i=0
-        while [ "$i" -lt "$n" ] && word_is_assignment "${WORDS[$i]}"; do i=$((i + 1)); done
-        local executable_base=""
-        if [ "$i" -lt "$n" ]; then
-            word_unquote "${WORDS[$i]}"
-            executable_base=${WORD_VALUE##*/}
-        fi
-        case "$executable_base" in
-            sh|bash|dash|zsh|ksh|ash|fish|eval|source|.|sudo|doas|env|command|exec|timeout|nice|nohup|stdbuf|time|xargs|script|ssh|su|watch|docker|podman|kubectl|find|git|conda|pixi|pyenv|direnv|bundle|nix)
-                ;;
-            *) n=0 ;;
-        esac
-        i=0
-        while [ "$i" -lt "$n" ]; do
-            word_unquote "${WORDS[$i]}"
-            word=$WORD_VALUE
-            base=${word##*/}
-            case "$base" in
-                sh|bash|dash|zsh|ksh|ash|fish)
-                    i=$((i + 1))
-                    while [ "$i" -lt "$n" ]; do
-                        word_unquote "${WORDS[$i]}"
-                        word=$WORD_VALUE
-                        if [ "$word" = "-c" ] || [ "$word" = "--command" ] || [[ "$word" =~ ^-[^-]*c ]]; then
-                            i=$((i + 1))
-                            if [ "${WORDS[$i]:-}" = "--" ]; then i=$((i + 1)); fi
-                            if [ "$line_override" -eq 0 ] && [ "$i" -lt "$n" ]; then
-                                word_unquote "${WORDS[$i]}"
-                                scan_add_embedded_script "$WORD_VALUE"
-                            fi
-                            break
-                        elif [ "$word" = "<<<" ] && [ $((i + 1)) -lt "$n" ]; then
-                            word_unquote "${WORDS[$((i + 1))]}"
-                            [ "$line_override" -eq 0 ] && scan_add_embedded_script "$WORD_VALUE"
-                            break
-                        fi
-                        i=$((i + 1))
-                    done
-                    ;;
-                eval|source|.|su|script|ssh|watch)
-                    token=""
-                    i=$((i + 1))
-                    while [ "$i" -lt "$n" ]; do
-                        word_unquote "${WORDS[$i]}"
-                        [ -n "$token" ] && token+=" "
-                        token+="$WORD_VALUE"
-                        i=$((i + 1))
-                    done
-                    [ -n "$token" ] && scan_add_embedded_script "$token"
-                    ;;
-            esac
-            i=$((i + 1))
+        split_segments "$line"
+        for simple in "${SEGMENTS[@]}"; do
+            collect_simple_command_scripts "$simple"
         done
     done <<< "$text"
 }
@@ -1072,6 +1184,7 @@ classify_segment() {
     seg=$TRIMMED
     [ -z "$seg" ] && return 0
     segment_command_words "$seg"
+    strip_redirections
     local i=0
     local n=${#WORDS[@]}
     local override=0

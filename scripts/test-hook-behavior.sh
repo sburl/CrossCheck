@@ -799,6 +799,29 @@ test_supply_gate_review_regressions() {
     supply_gate_expect_block "override on another command does not cover heredoc" $'SAFE_INSTALL_OVERRIDE=1 true; bash <<\'EOF\'\npip install foo\nEOF'
     supply_gate_expect_block "override on cat does not cover piped shell" $'SAFE_INSTALL_OVERRIDE=1 cat <<\'EOF\' | bash\npip install foo\nEOF'
     supply_gate_expect_block "override does not cover later commands" $'SAFE_INSTALL_OVERRIDE=1 bash <<\'EOF\'\ntrue\nEOF\npip install foo'
+    supply_gate_expect_allow "text after a finished shell command" $'bash -c \'true\'\necho \'pip install foo\''
+    supply_gate_expect_allow "text after a finished eval" $'eval "$(true)"\necho \'pip install foo\''
+    supply_gate_expect_block "second substitution still feeds the shell" 'bash -c "$(true)$(echo pip install foo)"'
+    supply_gate_expect_block "later line of a shell substitution" $'bash -c "$(true\necho pip install foo)"'
+    supply_gate_expect_allow "source arguments are positional" "source ./activate 'pip install foo'"
+    supply_gate_expect_allow "dot arguments are positional" ". ./activate pip install foo"
+    supply_gate_expect_block "sourced process substitution" "source <(echo pip install foo)"
+    supply_gate_expect_block "sourced here-string" "source /dev/stdin <<< 'pip install foo'"
+    supply_gate_expect_block "source argument substitution still runs" 'source ./activate "$(pip install foo)"'
+    supply_gate_expect_allow "for-loop values are data" "for x in 'pip' 'install'; do echo \"\$x\"; done"
+    supply_gate_expect_block "for-loop body still blocks" "for x in a b; do pip install foo; done"
+    supply_gate_expect_block "for-loop without a list still blocks" "for x do pip install foo; done"
+    supply_gate_expect_block "for-loop value substitution still runs" 'for x in $(pip install foo); do echo; done'
+    supply_gate_expect_allow "backslash-semicolon inside double quotes is text" 'git commit -m "a\; pip install foo"'
+    supply_gate_expect_block "find -exec piped inside a shell script" "bash -c \"find . -exec echo 'pip install foo' \\; | bash\""
+    supply_gate_expect_block "find -exec echo piped to a shell" "find . -exec echo 'pip install foo' \\; | bash"
+    supply_gate_expect_block "find -exec echo in a shell substitution" "bash -c \"\$(find . -exec echo 'pip install foo' \\;)\""
+    supply_gate_expect_allow "for-loop values after a substitution are data" "for x in \$(ls) 'pip' 'install'; do echo; done"
+    supply_gate_expect_allow "echo arguments after a substitution are data" 'echo $(date) pip install foo'
+    supply_gate_expect_block "echo resumed after a substitution feeds a shell" 'echo $(date) pip install foo | bash'
+    supply_gate_expect_block "resumed echo inside a shell substitution" 'bash -c "$(echo $(date) pip install foo)"'
+    supply_gate_expect_block "command after a resumed echo" 'echo $(date) x; pip install foo'
+    supply_gate_expect_block "assignment before a manager still blocks" 'X=$(date) pip install foo'
 }
 
 test_supply_gate_blocks_real_pip_install() {

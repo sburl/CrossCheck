@@ -202,11 +202,12 @@ scan_double() {
                 continue
             fi
             # Keep the value of an escaped character in the same shell word.
+            # Before any other character the backslash is literal, and that
+            # character still needs its own encoding, as in "a\; b".
             case "$next" in
-                '$'|'`'|'"'|'\\') scan_emit "$next" ;;
-                *) scan_emit "\\$next" ;;
+                '$'|'`'|'"'|'\\') scan_emit "$next"; SCAN_I=$((SCAN_I + 2)) ;;
+                *) scan_emit '\'; SCAN_I=$((SCAN_I + 1)) ;;
             esac
-            SCAN_I=$((SCAN_I + 2))
             continue
         fi
         if [ "$c" = '$' ] && [ "$next" = '(' ]; then
@@ -215,9 +216,7 @@ scan_double() {
         fi
         if [ "$c" = '`' ]; then
             SCAN_I=$((SCAN_I + 1))
-            scan_emit $'\n'
-            scan_code btick
-            scan_emit $'\n'
+            scan_substitution_body btick
             continue
         fi
         case "$c" in
@@ -232,6 +231,16 @@ scan_double() {
     done
 }
 
+# Put a substitution's commands on their own lines. The markers let
+# collect_embedded_shell_scripts tell them from the commands around them.
+scan_substitution_body() {
+    scan_emit $'\x11'
+    scan_emit $'\n'
+    scan_code "$1"
+    scan_emit $'\n'
+    scan_emit $'\x12'
+}
+
 scan_dollar_paren() {
     local third="${SCAN_CHARS[$((SCAN_I + 2))]}"
     local previous_sink=$SCAN_SUBSTITUTION_SINK
@@ -244,9 +253,7 @@ scan_dollar_paren() {
         return 0
     fi
     SCAN_I=$((SCAN_I + 2))
-    scan_emit $'\n'
-    scan_code paren
-    scan_emit $'\n'
+    scan_substitution_body paren
     SCAN_SUBSTITUTION_SINK=$previous_sink
 }
 
@@ -274,9 +281,7 @@ scan_arith() {
         fi
         if [ "$c" = '`' ]; then
             SCAN_I=$((SCAN_I + 1))
-            scan_emit $'\n'
-            scan_code btick
-            scan_emit $'\n'
+            scan_substitution_body btick
             continue
         fi
         if [ "$c" = '(' ]; then
@@ -643,9 +648,7 @@ scan_expansions_only() {
         fi
         if [ "$c" = '`' ]; then
             SCAN_I=$((SCAN_I + 1))
-            scan_emit $'\n'
-            scan_code btick
-            scan_emit $'\n'
+            scan_substitution_body btick
             continue
         fi
         SCAN_I=$((SCAN_I + 1))
@@ -749,9 +752,7 @@ scan_code() {
         fi
         if [ "$c" = '`' ]; then
             SCAN_I=$((SCAN_I + 1))
-            scan_emit $'\n'
-            scan_code btick
-            scan_emit $'\n'
+            scan_substitution_body btick
             continue
         fi
         if [ "$c" = "'" ]; then
@@ -790,7 +791,7 @@ scan_code() {
         # <(...) and >(...) run. Same as $(...): the inner command is executed.
         if { [ "$c" = '<' ] || [ "$c" = '>' ]; } && [ "$next" = '(' ]; then
             local previous_sink=$SCAN_SUBSTITUTION_SINK
-            scan_context_expects_code && SCAN_SUBSTITUTION_SINK=1
+            scan_context_expects_code process && SCAN_SUBSTITUTION_SINK=1
             SCAN_I=$((SCAN_I + 2))
             scan_emit $'\x0d'
             scan_emit $'\n'
@@ -939,6 +940,23 @@ unwrap_command() {
     UNWRAPPED_INDEX=$i
 }
 
+# Find the command whose output a shell reads. Behind a wrapper with options,
+# as in `find . -exec echo ...`, take the first word that names a printer.
+printing_command() {
+    local i n=${#WORDS[@]}
+    segment_executable
+    unwrap_command "$SEG_EXEC_INDEX"
+    [ "$UNWRAPPED_INDEX" -lt "$n" ] || return 0
+    word_unquote "${WORDS[$UNWRAPPED_INDEX]}"
+    is_command_wrapper "${WORD_VALUE##*/}" || [ "$UNWRAPPED_INDEX" -gt "$SEG_EXEC_INDEX" ] || return 0
+    for ((i = UNWRAPPED_INDEX; i < n; i++)); do
+        word_unquote "${WORDS[$i]}"
+        case "${WORD_VALUE##*/}" in
+            echo|printf|cat) UNWRAPPED_INDEX=$i; return 0 ;;
+        esac
+    done
+}
+
 word_unquote() {
     local word="$1"
     word="${word//$'\x07'/ }"
@@ -997,7 +1015,20 @@ collect_simple_command_scripts() {
                     i=$((i + 1))
                 done
                 ;;
-            eval|source|.|su|script|ssh|watch)
+            source|.)
+                # Operands are a filename and positional arguments. A
+                # here-string can still be the script, through /dev/stdin.
+                if [ "$i" -eq "$SEG_EXEC_INDEX" ]; then
+                    while [ $((i + 1)) -lt "$n" ]; do
+                        if [ "${WORDS[$i]}" = "<<<" ]; then
+                            word_unquote "${WORDS[$((i + 1))]}"
+                            scan_add_embedded_script "$WORD_VALUE"
+                        fi
+                        i=$((i + 1))
+                    done
+                fi
+                ;;
+            eval|su|script|ssh|watch)
                 token=""
                 i=$((i + 1))
                 while [ "$i" -lt "$n" ]; do
@@ -1014,21 +1045,37 @@ collect_simple_command_scripts() {
 }
 
 collect_embedded_shell_scripts() {
-    local text="$1" line token word base i n previous previous_sink first payload simple piped
-    previous_sink=0
+    local text="$1" line token word base i n previous first payload simple piped
+    # Per substitution depth: whether an interpreter reads its output, and
+    # whether its current simple command reads substituted text as code.
+    local depth=0 opens continued command_sink
+    local output_is_code=(0) reads_code=(0) prints=(0)
     while IFS= read -r line; do
+        continued=0
+        opens=0
+        case "$line" in
+            $'\x12'*|$'\x0e'*)
+                continued=1
+                [ "$depth" -gt 0 ] && depth=$((depth - 1))
+                ;;
+        esac
+        case "$line" in *$'\x11'|*$'\x0d') opens=1 ;; esac
+        line=${line//[$'\x11\x12']/}
+        # More arguments of an echo that a substitution interrupted.
+        if [ "$continued" -eq 1 ] && [ "${prints[$depth]}" -eq 1 ]; then
+            line="echo ${line#$'\x0e'}"
+        fi
         segment_command_words "$line"
         n=${#WORDS[@]}
         first=""
-        if [ "$previous_sink" -eq 1 ]; then
-            segment_executable
-            unwrap_command "$SEG_EXEC_INDEX"
+        if [ "${output_is_code[$depth]}" -eq 1 ]; then
+            printing_command
             if [ "$UNWRAPPED_INDEX" -lt "$n" ]; then
                 word_unquote "${WORDS[$UNWRAPPED_INDEX]}"
                 first=${WORD_VALUE##*/}
             fi
         fi
-        if [ "$previous_sink" -eq 1 ] && [[ "$first" =~ ^(echo|printf)$ ]]; then
+        if [ "${output_is_code[$depth]}" -eq 1 ] && [[ "$first" =~ ^(echo|printf)$ ]]; then
             payload=""
             local payload_start=$((UNWRAPPED_INDEX + 1))
             for ((i = payload_start; i < n; i++)); do
@@ -1036,28 +1083,50 @@ collect_embedded_shell_scripts() {
                 [ -n "$payload" ] && payload+=" "
                 payload+="$WORD_VALUE"
             done
-            if [[ "$payload" =~ (npm|npx|pnpm|yarn|pip3?|pipx|uv|cargo|gem|go|poetry|pipenv).*(install|add|exec) ]]; then
+            if [[ "$payload" =~ (npm|npx|pnpm|yarn|pip|uv|cargo|gem|go|poetry) ]]; then
                 scan_add_embedded_script "$payload"
             fi
-            previous_sink=0
         fi
         # A substitution that ends this line belongs to its last simple command.
         split_segments "$line"
         segment_command_words "${SEGMENTS[$((${#SEGMENTS[@]} - 1))]}"
         n=${#WORDS[@]}
         segment_executable
+        command_sink=0
+        # Text after a substitution continues the command that contains it.
+        if [ "$continued" -eq 1 ] && [ "${#SEGMENTS[@]}" -eq 1 ]; then
+            command_sink=${reads_code[$depth]}
+        fi
         case "$SEG_EXEC" in
-            eval|source|.) previous_sink=1 ;;
+            eval) command_sink=1 ;;
+            source|.)
+                # Only a substituted file or here-string is read as code.
+                [[ "${WORDS[*]}" = *$'\x0d'* || "${WORDS[*]}" = *'<<<'* ]] && command_sink=1
+                ;;
             sh|bash|dash|zsh|ksh|ash|fish)
                 for ((i = SEG_EXEC_INDEX + 1; i < n; i++)); do
                     word_unquote "${WORDS[$i]}"
                     if [ "$WORD_VALUE" = "-c" ] || [ "$WORD_VALUE" = "--command" ] || [[ "$WORD_VALUE" =~ ^-[^-]*c ]] || [[ "$WORD_VALUE" = *$'\x0d'* ]]; then
-                        previous_sink=1
+                        command_sink=1
                         break
                     fi
                 done
                 ;;
         esac
+        reads_code[depth]=$command_sink
+        if [ "$opens" -eq 1 ]; then
+            prints[depth]=0
+            printing_command
+            if [ "$UNWRAPPED_INDEX" -lt "$n" ]; then
+                word_unquote "${WORDS[$UNWRAPPED_INDEX]}"
+                case "${WORD_VALUE##*/}" in echo|printf) prints[depth]=1 ;; esac
+            fi
+            [ "${output_is_code[$depth]}" -eq 1 ] && command_sink=1
+            depth=$((depth + 1))
+            output_is_code[depth]=$command_sink
+            reads_code[depth]=0
+            prints[depth]=0
+        fi
         # Mark the segment after a real pipe. Output of `echo x; bash` or
         # `echo x & bash` never reaches the shell.
         token=${line//||/;}
@@ -1088,8 +1157,7 @@ collect_embedded_shell_scripts() {
                 fi
                 if [ "$receiver_shell" -eq 1 ]; then
                     segment_command_words "$previous"
-                    segment_executable
-                    unwrap_command "$SEG_EXEC_INDEX"
+                    printing_command
                     if [ "$UNWRAPPED_INDEX" -lt "${#WORDS[@]}" ]; then
                         word_unquote "${WORDS[$UNWRAPPED_INDEX]}"
                         first=${WORD_VALUE##*/}
@@ -1126,7 +1194,7 @@ collect_embedded_shell_scripts() {
 }
 
 scan_context_expects_code() {
-    local prefix segment first i word n
+    local kind="${1:-command}" prefix segment first i word n
     scan_flush
     # Only the current simple-command suffix matters. Keeping this bounded
     # avoids quadratic work on long commands with many substitutions.
@@ -1158,7 +1226,14 @@ scan_context_expects_code() {
     [ "$i" -ge "$n" ] && return 0
     first=${word##*/}
     case "$first" in
-        eval|source|.) return 0 ;;
+        eval) return 0 ;;
+        source|.)
+            # The operands are a filename and arguments, not script text.
+            if [ "$kind" = "process" ] || [[ "$segment" = *'<<<'* ]]; then
+                return 0
+            fi
+            return 1
+            ;;
         sh|bash|dash|zsh|ksh|ash|fish) return 0 ;;
     esac
     return 1
@@ -1258,6 +1333,8 @@ set_class_action() {
 
 classify_segment() {
     local seg
+    # Set when the arguments are data, so text after a substitution is too.
+    SEG_DATA=0
     trim_ws "$1"
     seg=$TRIMMED
     [ -z "$seg" ] && return 0
@@ -1284,7 +1361,16 @@ classify_segment() {
                 i=$((i + 2))
                 continue
                 ;;
-            if|then|else|elif|fi|for|do|done|while|until|case|'esac'|select|'!'|'('|')'|'{'|'}'|coproc)
+            for|select)
+                # `for NAME in WORDS` runs nothing. `for NAME do CMD` does.
+                if arg_is "$((i + 2))" "in"; then
+                    SEG_DATA=1
+                    return 0
+                fi
+                i=$((i + 2))
+                continue
+                ;;
+            if|then|else|elif|fi|do|done|while|until|case|'esac'|'!'|'('|')'|'{'|'}'|coproc)
                 i=$((i + 1))
                 continue
                 ;;
@@ -1300,8 +1386,11 @@ classify_segment() {
     base=${base##*/}
     case "$base" in
         socket|npm-safe-install) return 0 ;;
+        # Reads a file; the other operands are its positional parameters.
+        source|.) SEG_DATA=1; return 0 ;;
     esac
     if prose_command "$base"; then
+        SEG_DATA=1
         return 0
     fi
     local rest_start=$((i + 1))
@@ -1339,7 +1428,10 @@ classify_segment() {
     unwrap_command "$i"
     if [ "$UNWRAPPED_INDEX" -gt "$i" ] && [ "$UNWRAPPED_INDEX" -lt "$n" ]; then
         word_unquote "${WORDS[$UNWRAPPED_INDEX]}"
-        prose_command "${WORD_VALUE##*/}" && return 0
+        if prose_command "${WORD_VALUE##*/}"; then
+            SEG_DATA=1
+            return 0
+        fi
     fi
     scan_trailing_managers "$rest_start" "$seg"
     return $?
@@ -1560,6 +1652,7 @@ split_segments() {
     # >& and &> are redirects. Hide them so '&' can be a separator.
     s=${s//&>/$'\x01'}
     s=${s//>&/$'\x02'}
+    s=${s//[$'\x11\x12']/}
     old=$IFS
     IFS=$';|&\n'
     set -f
@@ -1576,27 +1669,52 @@ split_segments() {
         SEGMENTS[$i]=${s//$'\x02'/'>&'}
     done
 }
+# Print the first blocked action in the executed text $1. A function, because
+# bash 3.2 cannot parse a `case` inside $(...).
+first_blocked_action() {
+    local line seg class_status skip opens depth=0 data=(0)
+    while IFS= read -r line; do
+        skip=0
+        opens=0
+        case "$line" in
+            $'\x12'*|$'\x0e'*)
+                [ "$depth" -gt 0 ] && depth=$((depth - 1))
+                skip=${data[$depth]}
+                ;;
+        esac
+        case "$line" in *$'\x11'|*$'\x0d') opens=1 ;; esac
+        split_segments "$line"
+        for seg in "${SEGMENTS[@]}"; do
+            # The rest of an echo, `for` list or similar command.
+            if [ "$skip" -eq 1 ]; then
+                skip=0
+                continue
+            fi
+            CLASS_ACTION=""
+            classify_segment "$seg"
+            class_status=$?
+            data[depth]=$SEG_DATA
+            if [ "$class_status" -ne 0 ]; then
+                if [ -n "$CLASS_ACTION" ]; then
+                    printf '%s' "$CLASS_ACTION"
+                    return 0
+                fi
+                return 1
+            fi
+        done
+        if [ "$opens" -eq 1 ]; then
+            depth=$((depth + 1))
+            data[depth]=0
+        fi
+    done <<< "$1"
+}
 if ! needs_structural_scan "$cmd"; then
     exit 0
 fi
 set +e
 blocked_action=$(
     text=$(executed_text "$cmd") || exit 1
-    split_segments "$text"
-    CLASS_ACTION=""
-    for seg in "${SEGMENTS[@]+"${SEGMENTS[@]}"}"; do
-        CLASS_ACTION=""
-        classify_segment "$seg"
-        class_status=$?
-        if [ "$class_status" -ne 0 ]; then
-            if [ -n "$CLASS_ACTION" ]; then
-                printf '%s' "$CLASS_ACTION"
-                exit 0
-            fi
-            exit 1
-        fi
-    done
-    exit 0
+    first_blocked_action "$text"
 )
 scan_status=$?
 set -e

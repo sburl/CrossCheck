@@ -454,9 +454,12 @@ end_of_parens() {
     done
 }
 
+# Queue each $(...) and `...` in heredoc text. With "partial", text that ends
+# inside a substitution is left in COLLECT_REST so later lines can close it.
 collect_body_commands() {
-    local line="$1" i=0 c nxt j len rest plain
+    local line="$1" partial="${2:-}" i=0 c nxt j len rest plain
     local n=${#line}
+    COLLECT_REST=""
     while [ "$i" -lt "$n" ]; do
         # Jump over literal text. Walking long bodies one character is slow.
         rest=${line:i}
@@ -471,6 +474,10 @@ collect_body_commands() {
         nxt=${line:i+1:1}
         if [ "$c" = '$' ] && [ "$nxt" = '(' ]; then
             end_of_parens "$line" $((i + 1))
+            if [ -n "$partial" ] && [ "$END_POS" -ge "$n" ]; then
+                COLLECT_REST=${line:i}
+                return 0
+            fi
             len=$((END_POS - i + 1))
             scan_add_expansion "${line:i:len}"
             i=$((END_POS + 1))
@@ -488,6 +495,10 @@ collect_body_commands() {
                 fi
                 j=$((j + 1))
             done
+            if [ -n "$partial" ] && [ "$j" -ge "$n" ]; then
+                COLLECT_REST=${line:i}
+                return 0
+            fi
             len=$((j - i - 1))
             scan_add_expansion "${line:i+1:len}"
             i=$((j + 1))
@@ -548,7 +559,7 @@ scan_consume_heredocs() {
         local delim="$HD_DELIM"
         local quoted="$HD_QUOTED"
         local tabs="$HD_TABS"
-        local closed=0
+        local closed=0 open_text=""
         body=""
         while scan_read_line; do
             local compare="$SCAN_LINE"
@@ -563,14 +574,21 @@ scan_consume_heredocs() {
                 break
             fi
             body+="$SCAN_LINE"$'\n'
+            # Unquoted body: quotes are literal, but $(...) and backticks run, and
+            # a substitution may span lines. Once one is left open, gather the
+            # rest of the body and walk it once. Snippets are scanned later.
+            if [ -n "$open_text" ]; then
+                open_text+="$SCAN_LINE"$'\n'
+            elif [ "$quoted" = "0" ]; then
+                case "$SCAN_LINE" in
+                    *'$('*|*'`'*)
+                        collect_body_commands "$SCAN_LINE" partial
+                        [ -n "$COLLECT_REST" ] && open_text="$COLLECT_REST"$'\n'
+                        ;;
+                esac
+            fi
         done
-        # Unquoted body: quotes are literal, but $(...) and backticks run, and a
-        # substitution may span lines. Snippets are scanned after the outer walk.
-        if [ "$quoted" = "0" ]; then
-            case "$body" in
-                *'$('*|*'`'*) collect_body_commands "$body" ;;
-            esac
-        fi
+        [ -n "$open_text" ] && collect_body_commands "$open_text"
         # EOF before the delimiter: drop it so the loop cannot spin.
         if [ "$closed" -eq 0 ] && scan_peek_heredoc; then
             scan_drop_peeked_heredoc

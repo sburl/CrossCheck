@@ -812,6 +812,24 @@ test_supply_gate_review_regressions() {
     supply_gate_expect_block "for-loop body still blocks" "for x in a b; do pip install foo; done"
     supply_gate_expect_block "for-loop without a list still blocks" "for x do pip install foo; done"
     supply_gate_expect_block "for-loop value substitution still runs" 'for x in $(pip install foo); do echo; done'
+    supply_gate_expect_allow "git message words are text" "git commit -m 'pip' -m 'install'"
+    supply_gate_expect_block "git subcommand that runs a command" "git submodule foreach pip install foo"
+    supply_gate_expect_block "substitution in a git message still runs" 'git commit -m "$(pip install foo)"'
+    supply_gate_expect_allow "here-string to a script file is data" "bash /dev/null <<< 'pip install foo'"
+    supply_gate_expect_allow "heredoc to a script file is data" $'bash ./s.sh <<\'EOF\'\npip install foo\nEOF'
+    supply_gate_expect_allow "pipe to a script file is data" "echo 'pip install foo' | bash ./s.sh"
+    supply_gate_expect_block "shell options before a here-string" "bash -eo pipefail <<< 'pip install foo'"
+    supply_gate_expect_block "shell reading /dev/stdin" "bash /dev/stdin <<< 'pip install foo'"
+    supply_gate_expect_block "shell -s with arguments" "echo 'pip install foo' | bash -s -- a"
+    supply_gate_expect_block "redirection before a heredoc" $'bash 2> log <<\'EOF\'\npip install foo\nEOF'
+    supply_gate_expect_block "heredoc glued to the shell name" $'bash<<EOF\npip install foo\nEOF'
+    supply_gate_expect_allow "override on a piped shell" "echo 'pip install foo' | SAFE_INSTALL_OVERRIDE=1 bash"
+    supply_gate_expect_block "override on the producer does not cover the shell" "SAFE_INSTALL_OVERRIDE=1 echo 'pip install foo' | bash"
+    supply_gate_expect_allow "continued heredoc line hides the delimiter" $'cat <<EOF\nx\\\nEOF\npip install foo\nEOF'
+    supply_gate_expect_block "continued delimiter ends the heredoc" $'cat <<EOF\nEO\\\nF\npip install foo'
+    supply_gate_expect_block "quoted heredoc does not join lines" $'cat <<\'EOF\'\nx\\\nEOF\npip install foo\nEOF'
+    supply_gate_expect_allow "scanner behind env is allowed" "env CI=1 socket npm install foo"
+    supply_gate_expect_block "scanner name as an option value" "sudo -u socket npm install foo"
     supply_gate_expect_allow "backslash-semicolon inside double quotes is text" 'git commit -m "a\; pip install foo"'
     supply_gate_expect_block "find -exec piped inside a shell script" "bash -c \"find . -exec echo 'pip install foo' \\; | bash\""
     supply_gate_expect_block "find -exec echo piped to a shell" "find . -exec echo 'pip install foo' \\; | bash"

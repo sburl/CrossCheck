@@ -341,6 +341,13 @@ scan_parse_heredoc_op() {
     scan_append_literal_gap
 }
 
+# True when $1 ends in an odd number of backslashes.
+line_continues() {
+    case "$1" in *'\') ;; *) return 1 ;; esac
+    local tail="${1##*[!\\]}"
+    [ $((${#tail} % 2)) -eq 1 ]
+}
+
 scan_read_line() {
     SCAN_LINE=""
     if [ "$SCAN_I" -ge "$SCAN_N" ]; then
@@ -362,6 +369,9 @@ heredoc_receiver() {
     HEREDOC_PYTHON=0
     # Set when an interpreter without SAFE_INSTALL_OVERRIDE=1 reads the body.
     HEREDOC_UNAUTHORIZED=0
+    # `bash<<EOF` and `python3 -<<EOF` are two words. Every shell name ends in sh.
+    header=${header//sh<</sh <<}
+    header=${header//-<</- <<}
     if [ "$SCAN_SUBSTITUTION_SINK" -eq 1 ] && [[ "$header" = *"cat <<"* ]]; then
         HEREDOC_SHELL=1
         HEREDOC_UNAUTHORIZED=1
@@ -398,6 +408,7 @@ heredoc_receiver() {
             base=${word##*/}
             case "$base" in
                 sh|bash|dash|zsh|ksh|ash|fish)
+                shell_reads_stdin "$i" || break
                 HEREDOC_SHELL=1
                 [ "$override" -eq 1 ] || HEREDOC_UNAUTHORIZED=1
                 break
@@ -584,6 +595,15 @@ scan_consume_heredocs() {
         local closed=0 open_text=""
         body=""
         while scan_read_line; do
+            # Bash joins continued lines of an unquoted body before it looks for
+            # the delimiter.
+            if [ "$quoted" = "0" ]; then
+                local folded="$SCAN_LINE"
+                while line_continues "$folded" && scan_read_line; do
+                    folded="${folded%?}$SCAN_LINE"
+                done
+                SCAN_LINE="$folded"
+            fi
             local compare="$SCAN_LINE"
             if [ "$tabs" = "1" ]; then
                 while [ "${compare:0:1}" = $'\t' ]; do
@@ -884,6 +904,61 @@ is_shell_name() {
     return 1
 }
 
+# Whether the shell at WORDS[$1] may take its script from stdin. False only when
+# a script file is named. WORDS may be raw text or scanner output.
+shell_reads_stdin() {
+    local i=$(($1 + 1)) n=${#WORDS[@]} word options=1
+    local re='^[0-9]*(<<<|<<-|<<|&>>|&>|>>|>&|>\||<>|<&|<|>)(.*)$'
+    while [ "$i" -lt "$n" ]; do
+        word=${WORDS[$i]}
+        i=$((i + 1))
+        if [[ "$word" =~ $re ]]; then
+            [ -z "${BASH_REMATCH[2]}" ] && i=$((i + 1))
+            continue
+        fi
+        word_unquote "$word"
+        word=${WORD_VALUE//[\"\']/}
+        case "$word" in
+            '') continue ;;
+            # Not known until the command runs.
+            *'$'*|*'`'*|*'\'*) return 0 ;;
+            -|--) options=0; continue ;;
+        esac
+        if [ "$options" -eq 1 ]; then
+            case "$word" in
+                --rcfile|--init-file) i=$((i + 1)); continue ;;
+                --*) continue ;;
+                -*[cs]*) return 0 ;;
+                [-+]*[oO]) i=$((i + 1)); continue ;;
+                [-+]*) continue ;;
+            esac
+        fi
+        case "$word" in
+            /dev/stdin|/dev/fd/0|/proc/self/fd/0) return 0 ;;
+        esac
+        return 1
+    done
+    return 0
+}
+
+# Git subcommands that treat their arguments as text, paths or revisions. Others,
+# such as `submodule foreach` and aliases, may run a command. $1 is git's index.
+git_text_command() {
+    local i=$(($1 + 1)) n=${#WORDS[@]}
+    while [ "$i" -lt "$n" ]; do
+        word_unquote "${WORDS[$i]}"
+        case "$WORD_VALUE" in
+            -C) i=$((i + 2)) ;;
+            --no-pager|-P|-p|--paginate) i=$((i + 1)) ;;
+            commit|tag|log|grep|add|show|diff|notes|stash|branch|checkout|switch|restore|status|blame|shortlog|merge|revert|cherry-pick|reset|push|pull|fetch|rm|mv|ls-files|rev-parse|rev-list)
+                return 0
+                ;;
+            *) return 1 ;;
+        esac
+    done
+    return 1
+}
+
 # Commands that run another command named in their arguments.
 is_command_wrapper() {
     case "$1" in
@@ -971,12 +1046,13 @@ word_unquote() {
 # Queue the script text one simple command hands to a shell. Each command in a
 # list is checked on its own, so `true && bash -c '...'` is not skipped.
 collect_simple_command_scripts() {
-    local i n word base token
+    local i n word base token shell_index
     segment_command_words "$1"
     strip_redirections keep-herestring
     n=${#WORDS[@]}
     segment_executable
     [ "$SEG_OVERRIDE" -eq 1 ] && return 0
+    [ "$SEG_EXEC" = "git" ] && git_text_command "$SEG_EXEC_INDEX" && return 0
     case "$SEG_EXEC" in
         eval|source|.) ;;
         *) is_shell_name "$SEG_EXEC" || is_command_wrapper "$SEG_EXEC" || return 0 ;;
@@ -992,6 +1068,7 @@ collect_simple_command_scripts() {
         base=${word##*/}
         case "$base" in
             sh|bash|dash|zsh|ksh|ash|fish)
+                shell_index=$i
                 i=$((i + 1))
                 while [ "$i" -lt "$n" ]; do
                     word_unquote "${WORDS[$i]}"
@@ -1008,8 +1085,10 @@ collect_simple_command_scripts() {
                         [ "$SEG_EXEC" = "find" ] || return 0
                         break
                     elif [ "$word" = "<<<" ] && [ $((i + 1)) -lt "$n" ]; then
-                        word_unquote "${WORDS[$((i + 1))]}"
-                        scan_add_embedded_script "$WORD_VALUE"
+                        if shell_reads_stdin "$shell_index"; then
+                            word_unquote "${WORDS[$((i + 1))]}"
+                            scan_add_embedded_script "$WORD_VALUE"
+                        fi
                         break
                     fi
                     i=$((i + 1))
@@ -1144,13 +1223,17 @@ collect_embedded_shell_scripts() {
                 # reads the piped text as code. `grep bash` does not.
                 local receiver_shell=0
                 segment_executable
-                if is_shell_name "$SEG_EXEC"; then
-                    receiver_shell=1
+                if [ "$SEG_OVERRIDE" -eq 1 ]; then
+                    # An override on the receiver covers the script it reads.
+                    :
+                elif is_shell_name "$SEG_EXEC"; then
+                    shell_reads_stdin "$SEG_EXEC_INDEX" && receiver_shell=1
                 elif is_command_wrapper "$SEG_EXEC"; then
                     for ((i = SEG_EXEC_INDEX + 1; i < n; i++)); do
                         word_unquote "${WORDS[$i]}"
+                        [ "$WORD_VALUE" = "SAFE_INSTALL_OVERRIDE=1" ] && break
                         if is_shell_name "${WORD_VALUE##*/}"; then
-                            receiver_shell=1
+                            shell_reads_stdin "$i" && receiver_shell=1
                             break
                         fi
                     done
@@ -1424,11 +1507,16 @@ classify_segment() {
             fi
             ;;
     esac
-    # `env printf ... pip install` still only prints.
+    # `env printf ... pip install` still only prints, and `env socket npm install`
+    # still goes through the scanner.
     unwrap_command "$i"
-    if [ "$UNWRAPPED_INDEX" -gt "$i" ] && [ "$UNWRAPPED_INDEX" -lt "$n" ]; then
+    if [ "$UNWRAPPED_INDEX" -lt "$n" ]; then
         word_unquote "${WORDS[$UNWRAPPED_INDEX]}"
-        if prose_command "${WORD_VALUE##*/}"; then
+        base=${WORD_VALUE##*/}
+        case "$base" in
+            socket|npm-safe-install) return 0 ;;
+        esac
+        if prose_command "$base" || { [ "$base" = "git" ] && git_text_command "$UNWRAPPED_INDEX"; }; then
             SEG_DATA=1
             return 0
         fi

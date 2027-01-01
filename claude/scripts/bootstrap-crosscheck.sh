@@ -213,7 +213,7 @@ echo ""
 echo "📝 Step 7: Install agents..."
 if [ -d "$CROSSCHECK_DIR/agents" ]; then
     mkdir -p "$HOME/.claude/agents"
-    if cp -r "$CROSSCHECK_DIR/agents/"* "$HOME/.claude/agents/" 2>/dev/null; then
+    if cp -R "$CROSSCHECK_DIR/agents/"* "$HOME/.claude/agents/" 2>/dev/null; then
         agent_count=$(ls "$HOME/.claude/agents/" 2>/dev/null | wc -l | tr -d ' ')
         echo "   ✅ Installed $agent_count agents to ~/.claude/agents/"
     else

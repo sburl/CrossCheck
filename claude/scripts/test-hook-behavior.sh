@@ -1139,6 +1139,21 @@ test_supply_gate_review_regressions() {
     supply_gate_expect_block "for-loop body still blocks" "for x in a b; do pip install foo; done"
     supply_gate_expect_block "for-loop without a list still blocks" "for x do pip install foo; done"
     supply_gate_expect_block "for-loop value substitution still runs" 'for x in $(pip install foo); do echo; done'
+    supply_gate_expect_allow "later shell does not read a heredoc" $'cat <<\'EOF\'; bash </dev/null\npip install foo\nEOF'
+    supply_gate_expect_allow "earlier shell does not read a heredoc" $'bash -c true; cat <<\'EOF\'\npip install foo\nEOF'
+    supply_gate_expect_block "heredoc piped through a filter to a shell" $'cat <<\'EOF\' | tee x | bash\npip install foo\nEOF'
+    supply_gate_expect_block "heredoc with quoted separator piped to a shell" $'cat <<\'EOF\' "a;b" | bash\npip install foo\nEOF'
+    supply_gate_expect_block "heredoc on a compound command" $'if true; then bash; fi <<\'EOF\'\npip install foo\nEOF'
+    supply_gate_expect_block "heredoc written to a shell process" $'cat <<\'EOF\' > >(bash)\npip install foo\nEOF'
+    supply_gate_expect_allow "here-string to a sourced file is data" "source /dev/null <<< 'pip install foo'"
+    supply_gate_expect_allow "printf builds a printing command" "printf '%s %s\n' echo 'pip install foo' | bash"
+    supply_gate_expect_block "printf builds an install" "printf '%s %s\n' 'pip install' foo | bash"
+    supply_gate_expect_block "unquoted eval joins printf lines" "eval \$(printf '%s\n' pip install foo)"
+    supply_gate_expect_allow "python program arguments are data" "python3 -c 'x' -m 'pip' 'install'"
+    supply_gate_expect_allow "python script arguments are data" "python3 s.py -m pip install foo"
+    supply_gate_expect_block "python options before -m pip" "python3 -W ignore -Im pip install foo"
+    supply_gate_expect_block "python module glued to -m" "python3 -mpip install foo"
+    supply_gate_expect_block "pip options before install" "python3 -m pip -q install foo"
     supply_gate_expect_allow "git message words are text" "git commit -m 'pip' -m 'install'"
     supply_gate_expect_block "git subcommand that runs a command" "git submodule foreach pip install foo"
     supply_gate_expect_block "substitution in a git message still runs" 'git commit -m "$(pip install foo)"'

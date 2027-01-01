@@ -363,6 +363,40 @@ scan_read_line() {
     return 0
 }
 
+# Keep only the pipelines of a header line that own a heredoc, from the command
+# that owns it onwards: in `cat <<EOF; bash` the shell does not read the body.
+# Quotes, groups and compound commands can hide where a pipeline ends, so a
+# header with any of those is kept whole. Sets HEREDOC_HEADER.
+heredoc_pipelines() {
+    local rest="$1" bare part
+    local re="<<-?[[:space:]]*(\"[A-Za-z0-9_.-]+\"|'[A-Za-z0-9_.-]+'|\\\\[A-Za-z0-9_.-]+)"
+    local compound='(^|[[:space:];|&])(if|then|else|elif|for|while|until|case|select|do|done|fi|esac)([[:space:];|&]|$)'
+    HEREDOC_HEADER="$1"
+    while [[ "$rest" =~ $re ]]; do
+        rest=${rest/"${BASH_REMATCH[0]}"/<<EOF}
+    done
+    case "$rest" in
+        *[\"\'\`\\\(\)\{\}#]*|*'<<<'*) return 0 ;;
+    esac
+    [[ "$rest" =~ $compound ]] && return 0
+    bare=$rest
+    bare=${bare//&>/>}
+    bare=${bare//>&/>}
+    bare=${bare//<&/<}
+    bare=${bare//|&/|}
+    bare=${bare//||/;}
+    bare=${bare//&/;}
+    HEREDOC_HEADER=""
+    while [ -n "$bare" ]; do
+        part=${bare%%;*}
+        case "$bare" in *';'*) bare=${bare#*;} ;; *) bare="" ;; esac
+        while [[ "$part" = *'<<'* ]] && [[ "${part%%|*}" != *'<<'* ]]; do
+            part=${part#*|}
+        done
+        [[ "$part" = *'<<'* ]] && HEREDOC_HEADER+="$part;"
+    done
+}
+
 heredoc_receiver() {
     local header="$1" seg i n word base first python_index override
     HEREDOC_SHELL=0
@@ -376,7 +410,13 @@ heredoc_receiver() {
         HEREDOC_SHELL=1
         HEREDOC_UNAUTHORIZED=1
     fi
-    split_segments "$header"
+    # The commands in >(...) read what this line writes, like a pipe.
+    if [[ "$header" = *'>('* ]]; then
+        header=${header//\>\(/|}
+        header=${header//\)/ }
+    fi
+    heredoc_pipelines "$header"
+    split_segments "$HEREDOC_HEADER"
     for seg in "${SEGMENTS[@]}"; do
         segment_command_words "$seg"
         n=${#WORDS[@]}
@@ -1032,6 +1072,36 @@ printing_command() {
     done
 }
 
+# Set PRINTED to the text that `$2` (echo, printf or cat) writes, given its
+# operands from WORDS[$1]. Only plain %s formats are expanded. Anything else is
+# joined with spaces.
+printed_text() {
+    local i n=${#WORDS[@]} args=() rest
+    for ((i = $1; i < n; i++)); do
+        word_unquote "${WORDS[$i]}"
+        args+=("$WORD_VALUE")
+    done
+    PRINTED=""
+    [ "${#args[@]}" -eq 0 ] && return 0
+    if [ "$2" = "printf" ]; then
+        [ "${args[0]}" = "--" ] && args=("${args[@]:1}")
+        rest=${args[0]:-}
+        rest=${rest//%%/}
+        rest=${rest//%s/}
+        rest=${rest//\\n/}
+        rest=${rest//\\t/}
+        case "$rest" in
+            -*|*%*|*\\*) ;;
+            *)
+                # shellcheck disable=SC2059
+                printf -v PRINTED "${args[@]}"
+                return 0
+                ;;
+        esac
+    fi
+    PRINTED="${args[*]}"
+}
+
 word_unquote() {
     local word="$1"
     word="${word//$'\x07'/ }"
@@ -1097,7 +1167,7 @@ collect_simple_command_scripts() {
             source|.)
                 # Operands are a filename and positional arguments. A
                 # here-string can still be the script, through /dev/stdin.
-                if [ "$i" -eq "$SEG_EXEC_INDEX" ]; then
+                if [ "$i" -eq "$SEG_EXEC_INDEX" ] && shell_reads_stdin "$i"; then
                     while [ $((i + 1)) -lt "$n" ]; do
                         if [ "${WORDS[$i]}" = "<<<" ]; then
                             word_unquote "${WORDS[$((i + 1))]}"
@@ -1155,15 +1225,14 @@ collect_embedded_shell_scripts() {
             fi
         fi
         if [ "${output_is_code[$depth]}" -eq 1 ] && [[ "$first" =~ ^(echo|printf)$ ]]; then
-            payload=""
-            local payload_start=$((UNWRAPPED_INDEX + 1))
-            for ((i = payload_start; i < n; i++)); do
-                word_unquote "${WORDS[$i]}"
-                [ -n "$payload" ] && payload+=" "
-                payload+="$WORD_VALUE"
-            done
+            printed_text "$((UNWRAPPED_INDEX + 1))" "$first"
+            payload=$PRINTED
             if [[ "$payload" =~ (npm|npx|pnpm|yarn|pip|uv|cargo|gem|go|poetry) ]]; then
                 scan_add_embedded_script "$payload"
+                # Unquoted, `eval $(printf '%s\n' pip install x)` joins lines.
+                case "$payload" in
+                    *$'\n'*) scan_add_embedded_script "${payload//$'\n'/ }" ;;
+                esac
             fi
         fi
         # A substitution that ends this line belongs to its last simple command.
@@ -1257,11 +1326,8 @@ collect_embedded_shell_scripts() {
                                     payload_start=$((payload_start + 1))
                                 done
                             fi
-                            for ((i = payload_start; i < ${#WORDS[@]}; i++)); do
-                                word_unquote "${WORDS[$i]}"
-                                [ -n "$token" ] && token+=" "
-                                token+="$WORD_VALUE"
-                            done
+                            printed_text "$payload_start" "$first"
+                            token=$PRINTED
                             [ -n "$token" ] && scan_add_embedded_script "$token"
                         fi
                     fi
@@ -1397,6 +1463,48 @@ manager_subcommand() {
     MANAGER_SUB="$n"
 }
 
+# Find what python runs, from its first argument at WORDS[$1]. PYTHON_PROGRAM is
+# "script" for -c, stdin or a file, the module name for -m, or empty when it is
+# not known. PYTHON_ARGS is the index after the module name.
+python_program() {
+    local j="$1" n=${#WORDS[@]} word
+    PYTHON_PROGRAM=""
+    PYTHON_ARGS=$n
+    while [ "$j" -lt "$n" ]; do
+        word_unquote "${WORDS[$j]}"
+        word=$WORD_VALUE
+        j=$((j + 1))
+        case "$word" in
+            ''|*'$'*|-h|--help) return 0 ;;
+            --check-hash-based-pycs|-W|-X) j=$((j + 1)) ;;
+            --*|-W*|-X*) ;;
+            -) PYTHON_PROGRAM=script; return 0 ;;
+            -*)
+                # The first c or m in a cluster ends the options: `-Im pip`.
+                case "${word%%[cmWX]*}" in
+                    "$word") continue ;;
+                esac
+                word=${word#"${word%%[cmWX]*}"}
+                case "$word" in
+                    c*) PYTHON_PROGRAM=script; return 0 ;;
+                    W|X) j=$((j + 1)); continue ;;
+                    W*|X*) continue ;;
+                esac
+                word=${word#m}
+                if [ -z "$word" ] && [ "$j" -lt "$n" ]; then
+                    word_unquote "${WORDS[$j]}"
+                    word=$WORD_VALUE
+                    j=$((j + 1))
+                fi
+                PYTHON_PROGRAM=$word
+                PYTHON_ARGS=$j
+                return 0
+                ;;
+            *) PYTHON_PROGRAM=script; return 0 ;;
+        esac
+    done
+}
+
 set_class_action() {
     local manager_index="$1" n="$2" j word
     CLASS_ACTION=""
@@ -1477,22 +1585,22 @@ classify_segment() {
         return 0
     fi
     local rest_start=$((i + 1))
-    if [[ "$base" =~ ^python([0-9]+(\.[0-9]+)*)?$ ]]; then
-        local j=$rest_start
-        while [ "$j" -lt "$n" ]; do
-            word_unquote "${WORDS[$j]}"
-            local python_arg=$WORD_VALUE
-            if [ "$python_arg" = "-m" ] && [ $((j + 1)) -lt "$n" ]; then
-                word_unquote "${WORDS[$((j + 1))]}"
-            else
-                WORD_VALUE=""
-            fi
-            if [ "$python_arg" = "-m" ] && [ $((j + 1)) -lt "$n" ] && [ "$WORD_VALUE" = "pip" ]; then
-                classify_manager pip "$((j + 2))" "$n" "$seg" "$((j + 1))"
+    unwrap_command "$i"
+    word_unquote "${WORDS[$UNWRAPPED_INDEX]:-}"
+    if [[ "${WORD_VALUE##*/}" =~ ^python([0-9]+(\.[0-9]+)*)?$ ]]; then
+        python_program "$((UNWRAPPED_INDEX + 1))"
+        case "$PYTHON_PROGRAM" in
+            pip)
+                manager_subcommand pip "$PYTHON_ARGS" "$n"
+                classify_manager pip "$MANAGER_SUB" "$n" "$seg" "$((PYTHON_ARGS - 1))"
                 return $?
-            fi
-            j=$((j + 1))
-        done
+                ;;
+            script)
+                # The rest is the program's own arguments.
+                SEG_DATA=1
+                return 0
+                ;;
+        esac
     fi
     case "$base" in
         npm|npx|pnpm|yarn|pip|pip3|pipx|uv|cargo|gem|go|poetry|pipenv)
@@ -1726,6 +1834,8 @@ needs_structural_scan() {
     local re_gem='(^|[^[:alpha:]])gem([^[:alpha:]]|$)'
     local re_go='go[[:space:]]+install'
     [[ "$s" =~ $re_named ]] && return 0
+    # python3 -mpip
+    [[ "$s" = *mpip* ]] && return 0
     [[ "$s" =~ $re_pip ]] && return 0
     [[ "$s" =~ $re_escaped_pip ]] && return 0
     [[ "$s" =~ $re_uv ]] && return 0

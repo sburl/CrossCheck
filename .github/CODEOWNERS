@@ -6,3 +6,28 @@
 
 # Default owner for everything in the repo
 * @sburl
+
+# Control paths: changes here need approval from the isolated human operator
+# account. Agents act as @sburl, so @sburl must not own these. Switchyard
+# enforces this list with config/policy/protected_paths.yaml. The last matching
+# rule wins, so keep these below the default owner.
+
+# Approval rules, CI and dependency automation.
+/.github/CODEOWNERS @sburl-admin
+/.github/workflows/ @sburl-admin
+/.github/rulesets/ @sburl-admin
+/.github/dependabot.yml @sburl-admin
+/config/policy/ @sburl-admin
+
+# Git hooks, and the scripts that install, enforce or test them.
+/git-hooks/ @sburl-admin
+/claude/git-hooks/ @sburl-admin
+/codex/git-hooks/ @sburl-admin
+/scripts/ @sburl-admin
+/claude/scripts/ @sburl-admin
+/codex/scripts/ @sburl-admin
+
+# Agent permission and hook settings.
+/settings.template.json @sburl-admin
+/claude/settings.template.json @sburl-admin
+/codex/settings.template.json @sburl-admin

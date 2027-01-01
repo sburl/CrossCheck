@@ -1,0 +1,22 @@
+# Operator approval policy for CrossCheck. Switchyard reads this file from the
+# trusted base branch, never from a pull request checkout. Without it,
+# Switchyard falls back to the copy in its own private repository; if it cannot
+# read that, it protects every path and recognizes no approver.
+#
+# Approval is an APPROVE review on the exact current head from an operator who
+# is not the pull request author. Labels do not replace that review.
+# .github/CODEOWNERS decides which paths need it. Keep this list aligned with
+# Switchyard's operator policy.
+
+schema_version: 1
+
+operator_approval_labels:
+  - sy-op
+
+# The human operator account only. Agents act as sburl; never list it here.
+operator_approvers:
+  - sburl-admin
+
+# Agent accounts trusted to open pull requests, not to approve them.
+review_sweep_trusted_actors:
+  - sburl

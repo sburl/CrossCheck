@@ -1086,6 +1086,35 @@ supply_gate_expect_allow() {
 
 # Review findings on GIT-6494 (PR #158): each case was a bypass or a false block.
 test_supply_gate_review_regressions() {
+    supply_gate_expect_block "clustered Bash options with a variable as first operand" "bash -oo \${opt} errexit -c 'pip install foo'"
+    supply_gate_expect_block "clustered Bash options with variable operands" "bash -oo \${a} \${b} -c 'pip install foo'"
+    supply_gate_expect_block "Bash startup path supplied by a variable" "bash --rcfile \${HOME}/.bashrc -c 'pip install foo'"
+    supply_gate_expect_block "Bash option value supplied by a variable" "bash -o \${opt} -c 'pip install foo'"
+    supply_gate_expect_block "Bash command substitution after append redirection" 'bash &>> log -c "$(echo '\''pip install foo'\'')"'
+    supply_gate_expect_block "redirection between Bash option and name" 'bash -o 2>/dev/null pipefail -c "$(echo '\''pip install foo'\'')"'
+    supply_gate_expect_block "here-string after an optional Bash option name" "bash -oo pipefail <<< 'pip install foo'"
+    supply_gate_expect_block "each clustered -o has an option name" "bash -oo pipefail errexit -c 'pip install foo'"
+    supply_gate_expect_allow "script after multiple shell options owns its arguments" "bash -oo pipefail errexit ./s.sh -c 'pip install foo'"
+    supply_gate_expect_block "zsh emulation has its own option value" "zsh --emulate sh -c 'pip install foo'"
+    supply_gate_expect_block "fish init command has its own operand" "fish -C true -c 'pip install foo'"
+    supply_gate_expect_block "Bash startup file before command mode" "bash -rcfile /dev/null -c 'pip install foo'"
+    supply_gate_expect_block "Bash startup flag before command mode" "bash -norc -c 'pip install foo'"
+    supply_gate_expect_block "Bash single dash login before a program" "bash -login -c 'pip install foo'"
+    supply_gate_expect_block "Bash single dash init file consumes one operand" "bash -init-file /dev/null -c 'pip install foo'"
+    supply_gate_expect_allow "Bash login script owns its arguments" "bash -login ./s.sh -c 'pip install foo'"
+    supply_gate_expect_block "Bash single dash profile flag before a program" "bash -noprofile -c 'pip install foo'"
+    supply_gate_expect_block "clustered shell option with a value before -c" "bash -oe pipefail -c 'pip install foo'"
+    supply_gate_expect_allow "script owns printed positional text" 'bash ./s.sh -c "$(echo '\''pip install foo'\'')"'
+    supply_gate_expect_block "process substitution supplies the script" "bash <(echo 'pip install foo')"
+    supply_gate_expect_block "shell receives printed program text" 'bash -c "$(echo '\''pip install foo'\'')"'
+    supply_gate_expect_allow "quoted array values are data" "args=('pip' 'install' 'foo'); printf '%s\\n' \"\${args[@]}\""
+    supply_gate_expect_allow "array values can span lines" $'args=(\n pip install foo\n)'
+    supply_gate_expect_block "array command substitution still runs" 'args=("$(pip install foo)")'
+    supply_gate_expect_block "command after an array assignment still runs" 'args=(text); pip install foo'
+    supply_gate_expect_allow "script file owns its -c argument" "bash ./s.sh -c 'pip install foo'"
+    supply_gate_expect_allow "shell option argument precedes the script" "bash -o pipefail ./s.sh -c 'pip install foo'"
+    supply_gate_expect_block "shell option argument precedes the program" "bash -o pipefail -c 'pip install foo'"
+    supply_gate_expect_block "script argument substitution still runs" 'bash ./s.sh -c "$(pip install foo)"'
     supply_gate_expect_block 'bash -c after a text command' "true && bash -c 'cd /tmp; pip install foo'"
     supply_gate_expect_block 'bash -c inside an if body' "if true; then bash -c 'pip install foo'; fi"
     supply_gate_expect_block 'eval substitution after a text command' "true && eval \"\$(echo 'pip install foo')\""

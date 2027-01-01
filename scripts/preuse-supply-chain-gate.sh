@@ -752,7 +752,8 @@ scan_emit_redirection() {
 
 scan_code() {
     local end_type="$1"
-    local depth=0
+    local depth=0 in_array=0
+    local array_start='(^|[[:space:];|&])[A-Za-z_][A-Za-z0-9_]*[+]?=$'
     if [ "$end_type" = "paren" ]; then
         depth=1
     fi
@@ -764,6 +765,22 @@ scan_code() {
             SCAN_I=$((SCAN_I + 1))
             SCAN_DEPTH=$((SCAN_DEPTH - 1))
             return 0
+        fi
+        # Keep array elements in the assignment word. Substitutions still
+        # recurse into scan_code with their own command and array context.
+        if [ "$c" = '(' ] && [ "$SCAN_I" -gt 0 ] && [ "${SCAN_CHARS[$((SCAN_I - 1))]}" = '=' ]; then
+            scan_flush
+            if [[ "$SCAN_OUT" =~ $array_start ]]; then
+                in_array=1
+                SCAN_I=$((SCAN_I + 1))
+                continue
+            fi
+        fi
+        if [ "$in_array" -eq 1 ]; then
+            case "$c" in
+                ')') in_array=0; scan_append_literal_gap; SCAN_I=$((SCAN_I + 1)); continue ;;
+                ' '|$'\t'|$'\n') scan_emit $'\x07'; SCAN_I=$((SCAN_I + 1)); continue ;;
+            esac
         fi
         if [ "$end_type" = "paren" ] && [ "$c" = ')' ]; then
             depth=$((depth - 1))
@@ -944,10 +961,40 @@ is_shell_name() {
     return 1
 }
 
-# Whether the shell at WORDS[$1] may take its script from stdin. False only when
-# a script file is named. WORDS may be raw text or scanner output.
+# Bash accepts long options with one dash, and -o can occur inside a
+# short-option cluster. Skip these and their operands as a unit when
+# locating either a script filename or a command string. $2 indexes the
+# first possible operand in WORDS.
+bash_option_span() {
+    case "$1" in
+        --rcfile|--init-file|-rcfile|-init-file) OPTION_SPAN=2 ;;
+        -login|-noprofile|-norc|-noediting|-posix|-restricted|-verbose) OPTION_SPAN=1 ;;
+        --*|-*[cs]*) return 1 ;;
+        [-+]*[oO]*)
+            local names="${1//[^oO]/}" j=$2 redir='^[0-9]*(&>|<|>)'
+            OPTION_SPAN=1
+            while [ "$OPTION_SPAN" -le "${#names}" ] && [ "$j" -lt "${#WORDS[@]}" ]; do
+                # A redirection is never an option name. Bash can read
+                # stdin even if the last -o has no name.
+                [[ "${WORDS[$j]}" =~ $redir ]] && break
+                word_unquote "${WORDS[$j]}"
+                # Leave expansions for shell_reads_stdin. They can span
+                # several scanner words but are not several option names.
+                case "$WORD_VALUE" in [-+]*|*'$'*|'{'|'}') break ;; esac
+                OPTION_SPAN=$((OPTION_SPAN + 1))
+                j=$((j + 1))
+            done
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# False only for a named script. Otherwise inspect possible program sources
+# such as stdin and -c. WORDS may be raw text or scanner output.
 shell_reads_stdin() {
-    local i=$(($1 + 1)) n=${#WORDS[@]} word options=1
+    local i=$(($1 + 1)) n=${#WORDS[@]} word options=1 shell
+    word_unquote "${WORDS[$1]:-}"
+    shell=${WORD_VALUE##*/}
     local re='^[0-9]*(<<<|<<-|<<|&>>|&>|>>|>&|>\||<>|<&|<|>)(.*)$'
     while [ "$i" -lt "$n" ]; do
         word=${WORDS[$i]}
@@ -962,9 +1009,16 @@ shell_reads_stdin() {
             '') continue ;;
             # Not known until the command runs.
             *'$'*|*'`'*|*'\'*) return 0 ;;
+            # The scanner can split a parameter expansion into brace
+            # tokens. Neither token proves we have a script filename.
+            '{'|'}') [ "$shell" = bash ] && return 0 ;;
             -|--) options=0; continue ;;
         esac
         if [ "$options" -eq 1 ]; then
+            if [ "$shell" = bash ] && bash_option_span "$word" "$i"; then
+                i=$((i + OPTION_SPAN - 1))
+                continue
+            fi
             case "$word" in
                 --rcfile|--init-file) i=$((i + 1)); continue ;;
                 --*) continue ;;
@@ -1139,10 +1193,19 @@ collect_simple_command_scripts() {
         case "$base" in
             sh|bash|dash|zsh|ksh|ash|fish)
                 shell_index=$i
+                # Only use Bash's filename rule for a direct Bash invocation.
+                # Other shells and wrappers have their own option operands.
+                if [ "$base" = bash ] && [ "$i" -eq "$SEG_EXEC_INDEX" ] && ! shell_reads_stdin "$i"; then
+                    return 0
+                fi
                 i=$((i + 1))
                 while [ "$i" -lt "$n" ]; do
                     word_unquote "${WORDS[$i]}"
                     word=$WORD_VALUE
+                    if [ "$base" = bash ] && bash_option_span "$word" "$((i + 1))"; then
+                        i=$((i + OPTION_SPAN))
+                        continue
+                    fi
                     if [ "$word" = "-c" ] || [ "$word" = "--command" ] || [[ "$word" =~ ^-[^-]*c ]]; then
                         i=$((i + 1))
                         if [ "${WORDS[$i]:-}" = "--" ]; then i=$((i + 1)); fi
@@ -1252,13 +1315,26 @@ collect_embedded_shell_scripts() {
                 [[ "${WORDS[*]}" = *$'\x0d'* || "${WORDS[*]}" = *'<<<'* ]] && command_sink=1
                 ;;
             sh|bash|dash|zsh|ksh|ash|fish)
-                for ((i = SEG_EXEC_INDEX + 1; i < n; i++)); do
-                    word_unquote "${WORDS[$i]}"
-                    if [ "$WORD_VALUE" = "-c" ] || [ "$WORD_VALUE" = "--command" ] || [[ "$WORD_VALUE" =~ ^-[^-]*c ]] || [[ "$WORD_VALUE" = *$'\x0d'* ]]; then
-                        command_sink=1
-                        break
-                    fi
-                done
+                # A process substitution can supply the script itself.
+                if [[ "${WORDS[*]}" = *$'\x0d'* ]]; then
+                    command_sink=1
+                elif [ "$SEG_EXEC" = bash ]; then
+                    # Classify Bash's argv just as collect_simple_command_scripts
+                    # does. Redirections are not shell option operands.
+                    strip_redirections keep-herestring
+                    n=${#WORDS[@]}
+                    segment_executable
+                fi
+                if [ "$command_sink" -eq 0 ] &&
+                    { [ "$SEG_EXEC" != bash ] || shell_reads_stdin "$SEG_EXEC_INDEX"; }; then
+                    for ((i = SEG_EXEC_INDEX + 1; i < n; i++)); do
+                        word_unquote "${WORDS[$i]}"
+                        if [ "$WORD_VALUE" = "-c" ] || [ "$WORD_VALUE" = "--command" ] || [[ "$WORD_VALUE" =~ ^-[^-]*c ]]; then
+                            command_sink=1
+                            break
+                        fi
+                    done
+                fi
                 ;;
         esac
         reads_code[depth]=$command_sink

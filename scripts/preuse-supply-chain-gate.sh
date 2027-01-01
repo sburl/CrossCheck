@@ -750,10 +750,28 @@ scan_emit_redirection() {
     SCAN_I=$((SCAN_I + ${#1}))
 }
 
+# Whether the elements of array $1 are only data in $cmd. Running the array runs
+# its elements, so any other use of the name keeps them visible as a command.
+# The one use allowed is a final echo or printf whose output goes nowhere else.
+array_is_data() {
+    local word="(^|[^A-Za-z0-9_])$1([^A-Za-z0-9_]|\$)"
+    local assign="(^|[^A-Za-z0-9_])$1[+]?=[(](.*)\$"
+    local printed=$'^[^()]*[)][[:space:];]+(echo|printf)[ \t][^;|&<>()`\n]*[[:space:]]*$'
+    local before rest
+    # Indirect expansion can reach the array without naming it.
+    [[ "$cmd" = *'${!'* ]] && return 1
+    [[ "$cmd" =~ $assign ]] || return 1
+    rest=${BASH_REMATCH[2]}
+    before=${cmd:0:$((${#cmd} - ${#BASH_REMATCH[0]}))}
+    [[ "$before" =~ $word ]] && return 1
+    [[ "$rest" =~ $word ]] || return 0
+    [[ "$rest" =~ $printed ]]
+}
+
 scan_code() {
     local end_type="$1"
     local depth=0 in_array=0
-    local array_start='(^|[[:space:];|&])[A-Za-z_][A-Za-z0-9_]*[+]?=$'
+    local array_start='(^|[[:space:];|&])([A-Za-z_][A-Za-z0-9_]*)[+]?=$'
     if [ "$end_type" = "paren" ]; then
         depth=1
     fi
@@ -770,7 +788,7 @@ scan_code() {
         # recurse into scan_code with their own command and array context.
         if [ "$c" = '(' ] && [ "$SCAN_I" -gt 0 ] && [ "${SCAN_CHARS[$((SCAN_I - 1))]}" = '=' ]; then
             scan_flush
-            if [[ "$SCAN_OUT" =~ $array_start ]]; then
+            if [[ "$SCAN_OUT" =~ $array_start ]] && array_is_data "${BASH_REMATCH[2]}"; then
                 in_array=1
                 SCAN_I=$((SCAN_I + 1))
                 continue

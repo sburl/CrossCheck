@@ -1109,6 +1109,16 @@ test_supply_gate_review_regressions() {
     supply_gate_expect_block "shell receives printed program text" 'bash -c "$(echo '\''pip install foo'\'')"'
     supply_gate_expect_allow "quoted array values are data" "args=('pip' 'install' 'foo'); printf '%s\\n' \"\${args[@]}\""
     supply_gate_expect_allow "array values can span lines" $'args=(\n pip install foo\n)'
+    supply_gate_expect_block "running an array runs its elements" 'args=(pip install foo); "${args[@]}"'
+    supply_gate_expect_block "running a quoted array runs its elements" "args=('pip' 'install' 'foo'); \"\${args[@]}\""
+    supply_gate_expect_block "running an array through a wrapper" 'args=(pip install foo) && sudo "${args[@]}"'
+    supply_gate_expect_block "running an array on a later line" $'args=(\n pip install foo\n)\n"${args[@]}"'
+    supply_gate_expect_block "array text passed to a shell" 'args=(pip install foo); bash -c "${args[*]}"'
+    supply_gate_expect_block "array text piped to a shell" 'args=(pip install foo); echo "${args[*]}" | bash'
+    supply_gate_expect_block "array printed and then run" $'args=(pip install foo); echo "${args[@]}"\n"${args[@]}"'
+    supply_gate_expect_block "array run through a name reference" 'args=(pip install foo); declare -n r=args; "${r[@]}"'
+    supply_gate_expect_block "array run through indirect expansion" 'args=(pip install foo); x=ar; x+=gs[@]; "${!x}"'
+    supply_gate_expect_allow "printing an array does not run it" 'args=(pip install foo); echo "${args[@]}"'
     supply_gate_expect_block "array command substitution still runs" 'args=("$(pip install foo)")'
     supply_gate_expect_block "command after an array assignment still runs" 'args=(text); pip install foo'
     supply_gate_expect_allow "script file owns its -c argument" "bash ./s.sh -c 'pip install foo'"

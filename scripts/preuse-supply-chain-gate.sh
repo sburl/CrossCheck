@@ -332,7 +332,8 @@ scan_parse_heredoc_op() {
             *) delim+="$c"; SCAN_I=$((SCAN_I + 1)) ;;
         esac
     done
-    if [ -n "$delim" ]; then
+    # An explicitly empty delimiter (<<'') is valid. A blank line ends it.
+    if [ -n "$delim" ] || [ "$quoted" -eq 1 ]; then
         H_DELIM+=("$delim")
         H_QUOTED+=("$quoted")
         H_TABS+=("$tabs")
@@ -675,14 +676,13 @@ scan_consume_heredocs() {
         if [ "$closed" -eq 0 ] && scan_peek_heredoc; then
             scan_drop_peeked_heredoc
         fi
-        if [ "$closed" -eq 1 ]; then
-            if [ "$receiver" = "shell" ]; then
-                scan_add_expansion "$body"
-            elif [ "$receiver" = "python" ] && [[ "$body" =~ (^|[^[:alnum:]_])(npm|npx|pnpm|yarn|pip3?|pipx|uv|cargo|gem|go|poetry|pipenv)([[:space:][:punct:]]+(-[[:alnum:]_-]+[[:space:][:punct:]]+)*)?(install|add|exec)([^[:alnum:]_]|$) ]]; then
-                # Python stdin is executable code, not shell syntax. Fail closed
-                # when a single line names a whole manager and install verb.
-                scan_add_expansion "pip install <python-stdin-script>"
-            fi
+        # Bash also runs a body that ends at end of input without its delimiter.
+        if [ "$receiver" = "shell" ]; then
+            scan_add_expansion "$body"
+        elif [ "$receiver" = "python" ] && [[ "$body" =~ (^|[^[:alnum:]_])(npm|npx|pnpm|yarn|pip3?|pipx|uv|cargo|gem|go|poetry|pipenv)([[:space:][:punct:]]+(-[[:alnum:]_-]+[[:space:][:punct:]]+)*)?(install|add|exec)([^[:alnum:]_]|$) ]]; then
+            # Python stdin is executable code, not shell syntax. Fail closed
+            # when a single line names a whole manager and install verb.
+            scan_add_expansion "pip install <python-stdin-script>"
         fi
     done
 }

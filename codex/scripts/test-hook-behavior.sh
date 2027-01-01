@@ -1358,6 +1358,13 @@ test_supply_gate_review_regressions() {
     supply_gate_expect_block "shell receives printed program text" 'bash -c "$(echo '\''pip install foo'\'')"'
     supply_gate_expect_allow "quoted array values are data" "args=('pip' 'install' 'foo'); printf '%s\\n' \"\${args[@]}\""
     supply_gate_expect_allow "array values can span lines" $'args=(\n pip install foo\n)'
+    supply_gate_expect_allow "empty heredoc delimiter keeps the body as text" $'cat <<\'\'\n\'pip\' \'install\' foo\n\necho ok'
+    supply_gate_expect_block "install after an empty-delimiter heredoc" $'cat <<\'\'\nit\'s fine\n\npip install foo'
+    supply_gate_expect_block "install after a double-quoted empty delimiter" $'cat <<""\nsay "hi\n\npip install foo'
+    supply_gate_expect_block "heredoc text inside an empty-delimiter body" $'cat <<\'\'\ncat <<X\n\npip install foo\nX'
+    supply_gate_expect_block "shell reads an empty-delimiter heredoc" $'bash <<\'\'\npip install foo\n\n'
+    supply_gate_expect_block "shell reads an unterminated heredoc" $'bash <<\'EOF\'\npip install foo'
+    supply_gate_expect_allow "unterminated heredoc printed as text" $'cat <<\'EOF\'\npip install foo'
     supply_gate_expect_block "running an array runs its elements" 'args=(pip install foo); "${args[@]}"'
     supply_gate_expect_block "running a quoted array runs its elements" "args=('pip' 'install' 'foo'); \"\${args[@]}\""
     supply_gate_expect_block "running an array through a wrapper" 'args=(pip install foo) && sudo "${args[@]}"'

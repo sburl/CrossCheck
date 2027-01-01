@@ -1174,6 +1174,12 @@ printed_text() {
     PRINTED=""
     [ "${#args[@]}" -eq 0 ] && return 0
     if [ "$2" = "printf" ]; then
+        # The Bash builtin's `-v name` assigns the text and prints nothing. A
+        # path or a wrapper can name another printf, so those are still read.
+        word_unquote "${WORDS[$(($1 - 1))]}"
+        if [ "${args[0]}" = "-v" ] && [ "$WORD_VALUE" = "printf" ] && [ $(($1 - 1)) -eq "$SEG_EXEC_INDEX" ]; then
+            return 0
+        fi
         [ "${args[0]}" = "--" ] && args=("${args[@]:1}")
         rest=${args[0]:-}
         rest=${rest//%%/}
@@ -1201,6 +1207,30 @@ word_unquote() {
     word="${word//$'\x0c'/$'\n'}"
     word="${word//$'\x06'/}"
     WORD_VALUE="$word"
+}
+
+# Whether the shell at WORDS[$1] is exactly `bash -n -c SCRIPT`, which reads the
+# script without running it. Any other option can turn that off again: Bash still
+# reads options after -c, so `bash -n -c +n SCRIPT` runs.
+bash_syntax_check() {
+    [ "${#WORDS[@]}" -eq $(($1 + 4)) ] || return 1
+    arg_is "$(($1 + 1))" "-n" && arg_is "$(($1 + 2))" "-c" || return 1
+    word_unquote "${WORDS[$(($1 + 3))]}"
+    [[ "$WORD_VALUE" = [A-Za-z]* ]]
+}
+
+# Whether the words after Bash at WORDS[$1] are data for a program that is named
+# here: a script file, or a -c script that is one echo or printf.
+bash_arguments_are_data() {
+    local prints='^(echo|printf)[[:blank:]][^;|&<>()`]*$'
+    word_unquote "${WORDS[$1]}"
+    [ "${WORD_VALUE##*/}" = "bash" ] || return 1
+    shell_reads_stdin "$1" || return 0
+    arg_is "$(($1 + 1))" "-c" || return 1
+    # What it prints may reach another shell.
+    case "$cmd" in *'|'*|*'`'*|*'$('*|*'<('*|*'>('*) return 1 ;; esac
+    word_unquote "${WORDS[$(($1 + 2))]:-}"
+    [[ "$WORD_VALUE" != *$'\n'* && "$WORD_VALUE" =~ $prints ]]
 }
 
 # Queue the script text one simple command hands to a shell. Each command in a
@@ -1234,6 +1264,9 @@ collect_simple_command_scripts() {
                 if [ "$base" = bash ] && [ "$i" -eq "$SEG_EXEC_INDEX" ] && ! shell_reads_stdin "$i"; then
                     return 0
                 fi
+                if [ "$base" = bash ] && [ "$i" -eq "$SEG_EXEC_INDEX" ] && bash_syntax_check "$i"; then
+                    return 0
+                fi
                 i=$((i + 1))
                 while [ "$i" -lt "$n" ]; do
                     word_unquote "${WORDS[$i]}"
@@ -1244,7 +1277,18 @@ collect_simple_command_scripts() {
                     fi
                     if [ "$word" = "-c" ] || [ "$word" = "--command" ] || [[ "$word" =~ ^-[^-]*c ]]; then
                         i=$((i + 1))
-                        if [ "${WORDS[$i]:-}" = "--" ]; then i=$((i + 1)); fi
+                        # Options may also follow -c. The script comes after them.
+                        while [ "$i" -lt "$n" ]; do
+                            word_unquote "${WORDS[$i]}"
+                            case "$WORD_VALUE" in
+                                --) i=$((i + 1)); break ;;
+                                [-+]?*)
+                                    bash_option_span "$WORD_VALUE" "$((i + 1))" || OPTION_SPAN=1
+                                    i=$((i + OPTION_SPAN))
+                                    ;;
+                                *) break ;;
+                            esac
+                        done
                         if [ "$i" -lt "$n" ]; then
                             word_unquote "${WORDS[$i]}"
                             scan_add_embedded_script "$WORD_VALUE"
@@ -1292,8 +1336,40 @@ collect_simple_command_scripts() {
     done
 }
 
+# Whether $1 names an install anywhere, ignoring shell structure. Used only for
+# text that reaches a shell in a way the scanner cannot follow.
+mentions_install() {
+    local unsafe='(^|[[:space:];&|`(])(npm[[:space:]]+(install|i|add|create)([[:space:];&|<>)]|$)|npm[[:space:]]+exec[[:space:]]|npx[[:space:]]+[^-]|pnpm[[:space:]]+(add|install)([[:space:];&|<>)]|$)|yarn[[:space:]]+(add|install)([[:space:];&|<>)]|$)|pip[[:space:]]+install([[:space:];&|<>)]|$)|pipx[[:space:]]+install([[:space:];&|<>)]|$)|uv[[:space:]]+add([[:space:];&|<>)]|$)|uv[[:space:]]+pip[[:space:]]+install([[:space:];&|<>)]|$)|cargo[[:space:]]+install([[:space:];&|<>)]|$)|gem[[:space:]]+install([[:space:];&|<>)]|$)|go[[:space:]]+install[[:space:]]+[a-zA-Z])'
+    [[ "$1" =~ $unsafe ]]
+}
+
+# Whether the command runs text that it builds: the output of a substitution in
+# command position, or text given to eval, source or a shell by substitution,
+# here-string or process substitution. The scanner follows the simple cases. For
+# the rest, an install named anywhere in the command is blocked, so the gate is
+# never looser than plain pattern matching when generated text can run.
+runs_generated_text() {
+    local shells='(^|[[:space:];|&({/"])(ba|da|z|k|a|fi)?sh([[:space:]<>)]|$)'
+    local readers='(^|[[:space:];|&({])(eval|source|[.])[[:space:]]'
+    local command='(^|[;&|({!]|[[:space:]](then|do|else|time|sudo|env|exec|command))[[:space:]]*"?([$][(]|`)'
+    local assigned='(^|[[:space:];&|(])([A-Za-z_][A-Za-z0-9_]*)="?([$][(]|`)'
+    local rest="$1" name run
+    if [[ "$1" =~ $shells || "$1" =~ $readers ]]; then
+        case "$1" in *'$('*|*'`'*|*'<('*|*'>('*) return 0 ;; esac
+    fi
+    [[ "$1" =~ $command ]] && return 0
+    # x=$(...); $x
+    while [[ "$rest" =~ $assigned ]]; do
+        name=${BASH_REMATCH[2]}
+        rest=${rest#*"${BASH_REMATCH[0]}"}
+        run="(^|[;&|({!]|[[:space:]](then|do|else|time|sudo|env|exec|command))[[:space:]]*\"?[$][{]?$name"
+        [[ "$rest" =~ $run ]] && return 0
+    done
+    return 1
+}
+
 collect_embedded_shell_scripts() {
-    local text="$1" line token word base i n previous first payload simple piped
+    local text="$1" line token word base i n previous previous_piped first payload simple piped resolved
     # Per substitution depth: whether an interpreter reads its output, and
     # whether its current simple command reads substituted text as code.
     local depth=0 opens continued command_sink
@@ -1394,6 +1470,7 @@ collect_embedded_shell_scripts() {
         token=${token//>|/>}
         split_segments "${token//|/|$'\x0f'}"
         previous=""
+        previous_piped=0
         for token in "${SEGMENTS[@]}"; do
             piped=0
             case "$token" in $'\x0f'*) piped=1; token=${token#?} ;; esac
@@ -1420,12 +1497,14 @@ collect_embedded_shell_scripts() {
                     done
                 fi
                 if [ "$receiver_shell" -eq 1 ]; then
+                    resolved=0
                     segment_command_words "$previous"
                     printing_command
                     if [ "$UNWRAPPED_INDEX" -lt "${#WORDS[@]}" ]; then
                         word_unquote "${WORDS[$UNWRAPPED_INDEX]}"
                         first=${WORD_VALUE##*/}
                         if [[ "$first" =~ ^(echo|printf|cat)$ ]]; then
+                            [ "$first" = "cat" ] || resolved=1
                             token=""
                             local payload_start=$((UNWRAPPED_INDEX + 1))
                             if [ "$first" = "cat" ]; then
@@ -1443,8 +1522,14 @@ collect_embedded_shell_scripts() {
                             [ -n "$token" ] && scan_add_embedded_script "$token"
                         fi
                     fi
+                    # A group, a compound command, a filter or another program
+                    # feeds the shell. Its output is not known here.
+                    if { [ "$resolved" -eq 0 ] || [ "$previous_piped" -eq 1 ]; } && mentions_install "$cmd"; then
+                        scan_add_embedded_script "pip install <text piped to a shell>"
+                    fi
                 fi
             fi
+            previous_piped=$piped
             previous="$token"
         done
         split_segments "$line"
@@ -1518,8 +1603,10 @@ prose_command() {
 
 # A later manager word is the command a wrapper runs. classify_manager applies
 # the historical allow rules (npm ci, offline, frozen lockfile, --no-deps).
+# With $3 set, a quoted manager name is an argument and not a command. Unquoted
+# names stay blocked, because a wrapper script may run its arguments.
 scan_trailing_managers() {
-    local j="$1" seg="$2" b override=0 nwords=${#WORDS[@]}
+    local j="$1" seg="$2" quoted_is_data="${3:-0}" b override=0 nwords=${#WORDS[@]}
     while [ "$j" -lt "$nwords" ]; do
         local word
         word_unquote "${WORDS[$j]}"
@@ -1532,6 +1619,10 @@ scan_trailing_managers() {
         b=${word##*/}
         case "$b" in
             npm|npx|pnpm|yarn|pip|pip3|pipx|uv|cargo|gem|go|poetry|pipenv)
+                if [ "$quoted_is_data" -eq 1 ] && [[ "${WORDS[$j]}" = $'\x06'*$'\x06' ]]; then
+                    j=$((j + 1))
+                    continue
+                fi
                 if [ "$override" -eq 1 ]; then
                     return 0
                 fi
@@ -1741,7 +1832,9 @@ classify_segment() {
             return 0
         fi
     fi
-    scan_trailing_managers "$rest_start" "$seg"
+    local quoted_is_data=0
+    bash_arguments_are_data "$i" && quoted_is_data=1
+    scan_trailing_managers "$rest_start" "$seg" "$quoted_is_data"
     return $?
 }
 
@@ -2032,6 +2125,9 @@ set -e
 if [ "$scan_status" -ne 0 ]; then
     echo "🛡️  Supply-chain gate: could not parse the command, refusing it." >&2
     exit 2
+fi
+if [ -z "$blocked_action" ] && [[ "$cmd" != *SAFE_INSTALL_OVERRIDE=1* ]] && mentions_install "$cmd" && runs_generated_text "$cmd"; then
+    blocked_action="an install named in a command that runs generated text"
 fi
 if [ -n "$blocked_action" ]; then
     cat >&2 <<EOF

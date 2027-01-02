@@ -986,6 +986,71 @@ test_postmerge_waterfall_reminder
 echo ""
 
 # ============================================================
+# Supply-chain gate: install text versus install commands (GIT-6494)
+# ============================================================
+echo "📦 Supply-chain gate"
+
+run_supply_chain_gate() {
+    # codex/ ships no gate of its own, so its suite checks the shared one.
+    local gate="$CROSSCHECK_DIR/scripts/preuse-supply-chain-gate.sh"
+    [ -f "$gate" ] || gate="$CROSSCHECK_DIR/../scripts/preuse-supply-chain-gate.sh"
+    jq -cn --arg c "$1" '{tool_name:"Bash",tool_input:{command:$c}}' | "$BASH" "$gate" 2>&1
+}
+
+expect_supply_chain_gate() {
+    local want="$1" command="$2" got=0
+    run_supply_chain_gate "$command" >/dev/null || got=$?
+    if [ "$got" -eq "$want" ]; then
+        pass "Supply-chain gate exits $want: $(printf '%q' "$command")"
+    else
+        fail "Supply-chain gate exited $got, expected $want: $(printf '%q' "$command")"
+    fi
+}
+
+test_supply_chain_gate_text_and_commands() {
+    local i="pip install foo" msg="\"\$(cat <<'EOF'" command output
+    # Text that only mentions an install.
+    for command in \
+        "git commit -m 'docs: run $i'" \
+        "git add . && git commit -m \"run $i\" && git push origin HEAD 2>&1" \
+        "gh pr comment 5 --body 'run $i' && echo ok" \
+        "echo \"run $i\" >> README.md" \
+        "echo ok # $i" \
+        $'cat > n.md <<\'EOF\'\n$ '"$i"$' `x` $(y)\nEOF\ngit add n.md' \
+        $'cat > n.md <<EOF\nrun '"$i"$'\nEOF' \
+        "gh pr create --title \"fix: x y\" --body $msg"$'\nfix(gate): it\'s '"$i"$'\nEOF\n)"' \
+        "git commit -m $msg"$'\ndocs: '"$i"$'\nEOF\n)" && git push'; do
+        expect_supply_chain_gate 0 "$command"
+    done
+    # Commands that install, or hand the text to something that could run it.
+    for command in \
+        "$i" "echo x; $i" "npm install" "echo 'a b' && npx foo" \
+        "bash -c 'x; $i'" "echo 'run $i' | bash" "eval ' $i'" \
+        "echo \"\$($i)\"" "git -c alias.x='! $i' x" \
+        "echo 'x; $i' > .git/hooks/pre-commit; git commit -m x" \
+        "echo 'x; $i' | tee x.sh" "echo 'x; $i' >&1x.sh" \
+        "echo 'x; $i' > a.md > b.sh" "echo 'x; $i' > a.md.sh" \
+        "git push --receive-pack='x; $i' ." \
+        $'bash <<\'E\'\n'"$i"$'\nE' $'cat <<E\nx\nE\n'"$i" \
+        $'cat <<EOF2\nEOF\necho \'\nEOF2\n'"$i"$'\necho \'' \
+        $'echo a\r#b; '"$i" $'echo \'a\'\001; '"$i" \
+        "echo $msg"$'\n) "; '"$i"$'; echo "\nEOF\n)"' \
+        "echo $msg"$'\nx\nEOF)"; '"$i"$'; echo "\nEOF\n)"' \
+        "echo $msg"$'\nit\'s\nEOF\n)"; echo \')"; '"$i"$'; echo "x\''; do
+        expect_supply_chain_gate 2 "$command"
+    done
+    output=$(run_supply_chain_gate "cd x && pip  install foo") || true
+    if echo "$output" | grep -q "Install action found: pip install$"; then
+        pass "Supply-chain gate names the install action it found"
+    else
+        fail "Supply-chain gate should name the install action it found"
+    fi
+}
+
+test_supply_chain_gate_text_and_commands
+echo ""
+
+# ============================================================
 # Summary
 # ============================================================
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"

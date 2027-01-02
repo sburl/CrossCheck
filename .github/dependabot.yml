@@ -7,16 +7,13 @@
 version: 2
 updates:
   # GitHub Actions -- always active
-  # Public repo, so public-tier cooldown (7d default / 15d major)
+  # 7-day cooldown for every update: github-actions does not support semver-* keys
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
     cooldown:
       default-days: 7
-      semver-major-days: 15
-      semver-minor-days: 7
-      semver-patch-days: 7
 
   # Node.js -- uncomment if you have a package.json
   # - package-ecosystem: "npm"
